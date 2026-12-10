@@ -3,9 +3,14 @@ name: Build and Publish Image
 # Publishes the container image for Kubernetes (README: "Run on Kubernetes")
 # to this repository's GitHub Container Registry:
 #
-#   v1.2.3 tag  ->  :1.2.3 and :latest
-#   main        ->  :main and :sha-<commit>
-#   manually    ->  the tag you enter, built from the branch you pick
+#   v1.2.3 tag        ->  :1.2.3 and :latest
+#   image-v1.2.3 tag  ->  :1.2.3 and :latest
+#   main              ->  :main and :sha-<commit>
+#   manually          ->  the tag you enter, built from the branch you pick
+#
+# image-v* tags publish a version of the image without a release: a v* tag
+# also runs the release workflow (packages, bin/release.sh). Renovate and
+# similar tools follow the X.Y.Z tags; they cannot follow :sha-<commit>.
 
 on:
   push:
@@ -13,6 +18,7 @@ on:
       - main
     tags:
       - 'v*'
+      - 'image-v*'
   workflow_dispatch:
     inputs:
       tag:
@@ -53,7 +59,12 @@ jobs:
             VERSION="${REQUESTED_TAG}"
             TAGS="${REQUESTED_TAG}"
           elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            VERSION="${GITHUB_REF_NAME#v}"
+            VERSION="${GITHUB_REF_NAME#image-}"
+            VERSION="${VERSION#v}"
+            if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Version tags must be vX.Y.Z or image-vX.Y.Z."
+              exit 1
+            fi
             TAGS="${VERSION} latest"
           else
             VERSION="${GITHUB_REF_NAME}-${SHORT_SHA}"

@@ -370,7 +370,14 @@ of the ingress controller sends its traffic to FlowGuard's ports.
 The [image workflow](.github/workflows/image.yml) publishes
 `ghcr.io/<owner>/flowguard-proxy` for `linux/amd64` and `linux/arm64`: a
 version tag and `latest` for each release, and `main` and `sha-<commit>` for
-the main branch. To build it yourself:
+the main branch. A git tag `image-vX.Y.Z` publishes `X.Y.Z` and `latest` from
+that commit without a release, so tools such as Renovate can follow the image:
+
+```bash
+git tag image-v0.34.0 origin/main && git push origin image-v0.34.0
+```
+
+To build it yourself:
 
 ```bash
 docker build --build-arg VERSION=0.34.0 -t registry.example.com/flowguard:0.34.0 .
