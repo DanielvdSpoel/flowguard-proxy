@@ -49,8 +49,8 @@ type Config struct {
 	KubernetesCertificates bool
 	// KubernetesNamespaces limits KubernetesCertificates to the TLS Secrets
 	// of these namespaces. Empty reads all namespaces.
-	KubernetesNamespaces   []string
-	Updater                *updater.Updater
+	KubernetesNamespaces []string
+	Updater              *updater.Updater
 	// Fail2Ban replaces the default Fail2Ban manager, mainly for tests.
 	Fail2Ban *fail2ban.Manager
 	// ShutdownTimeout is how long servers drain in-flight requests before
