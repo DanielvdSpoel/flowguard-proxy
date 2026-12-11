@@ -41,6 +41,10 @@ type KubernetesConfig struct {
 	TokenPath string
 	// CAPath is the CA bundle that signs the API server's certificate.
 	CAPath string
+	// Namespaces limits the Secrets to these namespaces, each read with its
+	// own list and watch, so the service account only needs a Role in each.
+	// Empty reads the Secrets of all namespaces, which needs a ClusterRole.
+	Namespaces []string
 }
 
 // InClusterKubernetesConfig returns the configuration of the pod FlowGuard
@@ -67,11 +71,13 @@ type kubernetesTLSSecret struct {
 	key         []byte
 }
 
-// kubernetesSecrets keeps the cluster's TLS Secrets in memory, from one list
-// request followed by a watch.
+// kubernetesSecrets keeps the TLS Secrets of one namespace, or of the whole
+// cluster, in memory, from one list request followed by a watch.
 type kubernetesSecrets struct {
 	config KubernetesConfig
 	client *http.Client
+	// namespace is the namespace to read, or empty for all namespaces.
+	namespace string
 
 	mu              sync.RWMutex
 	secrets         map[string]kubernetesTLSSecret
@@ -114,7 +120,88 @@ type kubernetesStatus struct {
 // for the API server, so the Secrets must be listed again.
 var errKubernetesResourceExpired = errors.New("resource version expired")
 
-func newKubernetesSecrets(config KubernetesConfig) (*kubernetesSecrets, error) {
+// kubernetesSecretSet reads the TLS Secrets of each configured namespace, or
+// of the whole cluster when no namespaces are configured.
+type kubernetesSecretSet struct {
+	scopes []*kubernetesSecrets
+}
+
+func newKubernetesSecretSet(config KubernetesConfig) (*kubernetesSecretSet, error) {
+	namespaces := []string{""}
+	if len(config.Namespaces) > 0 {
+		namespaces = nil
+		for _, namespace := range config.Namespaces {
+			namespace = strings.TrimSpace(namespace)
+			if namespace == "" || slices.Contains(namespaces, namespace) {
+				continue
+			}
+			if strings.ContainsAny(namespace, "/?#%") {
+				return nil, fmt.Errorf("invalid Kubernetes namespace %q", namespace)
+			}
+			namespaces = append(namespaces, namespace)
+		}
+		if len(namespaces) == 0 {
+			return nil, errors.New("no Kubernetes namespaces given")
+		}
+	}
+
+	set := &kubernetesSecretSet{}
+	for _, namespace := range namespaces {
+		scope, err := newKubernetesSecrets(config, namespace)
+		if err != nil {
+			return nil, err
+		}
+		set.scopes = append(set.scopes, scope)
+	}
+	return set, nil
+}
+
+// list reads every namespace once. Namespaces that fail are skipped and
+// read again by run.
+func (s *kubernetesSecretSet) list(ctx context.Context) error {
+	var errs []error
+	for _, scope := range s.scopes {
+		if err := scope.list(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", scope.describe(), err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// isSynced reports whether the Secrets of at least one namespace were listed
+// successfully. A namespace that cannot be read, such as one that was
+// deleted together with its Role, must not keep the other certificates out.
+func (s *kubernetesSecretSet) isSynced() bool {
+	return slices.ContainsFunc(s.scopes, (*kubernetesSecrets).isSynced)
+}
+
+// snapshot returns the known TLS Secrets of all namespaces, ordered by
+// namespace and name.
+func (s *kubernetesSecretSet) snapshot() []kubernetesTLSSecret {
+	var secrets []kubernetesTLSSecret
+	for _, scope := range s.scopes {
+		secrets = append(secrets, scope.snapshot()...)
+	}
+	slices.SortFunc(secrets, func(a, b kubernetesTLSSecret) int {
+		return strings.Compare(a.id, b.id)
+	})
+	return secrets
+}
+
+// run keeps the Secrets of every namespace up to date until stop is closed.
+func (s *kubernetesSecretSet) run(stop <-chan struct{}, changed func()) {
+	var wg sync.WaitGroup
+	for _, scope := range s.scopes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			scope.run(stop, changed)
+		}()
+	}
+	wg.Wait()
+}
+
+func newKubernetesSecrets(config KubernetesConfig, namespace string) (*kubernetesSecrets, error) {
 	if _, err := url.Parse(config.APIServer); err != nil || config.APIServer == "" {
 		return nil, fmt.Errorf("invalid Kubernetes API server %q", config.APIServer)
 	}
@@ -143,10 +230,27 @@ func newKubernetesSecrets(config KubernetesConfig) (*kubernetesSecrets, error) {
 	}
 
 	return &kubernetesSecrets{
-		config:  config,
-		client:  &http.Client{Transport: transport},
-		secrets: make(map[string]kubernetesTLSSecret),
+		config:    config,
+		client:    &http.Client{Transport: transport},
+		namespace: namespace,
+		secrets:   make(map[string]kubernetesTLSSecret),
 	}, nil
+}
+
+// describe names what is read, for log messages.
+func (k *kubernetesSecrets) describe() string {
+	if k.namespace == "" {
+		return "all namespaces"
+	}
+	return "namespace " + k.namespace
+}
+
+// path is the API path of the Secrets that are read.
+func (k *kubernetesSecrets) path() string {
+	if k.namespace == "" {
+		return "/api/v1/secrets"
+	}
+	return "/api/v1/namespaces/" + k.namespace + "/secrets"
 }
 
 // isSynced reports whether the Secrets were listed successfully at least once.
@@ -174,7 +278,7 @@ func (k *kubernetesSecrets) snapshot() []kubernetesTLSSecret {
 func (k *kubernetesSecrets) get(ctx context.Context, query url.Values) (*http.Response, error) {
 	query.Set("fieldSelector", "type="+kubernetesTLSSecretType)
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(k.config.APIServer, "/")+"/api/v1/secrets?"+query.Encode(), nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(k.config.APIServer, "/")+k.path()+"?"+query.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +311,7 @@ func (k *kubernetesSecrets) get(ctx context.Context, query url.Values) (*http.Re
 	return nil, fmt.Errorf("Kubernetes API returned %s", response.Status)
 }
 
-// list replaces the known Secrets with the cluster's current TLS Secrets.
+// list replaces the known Secrets with the current TLS Secrets.
 func (k *kubernetesSecrets) list(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, kubernetesListTimeout)
 	defer cancel()
@@ -377,7 +481,7 @@ func (k *kubernetesSecrets) run(stop <-chan struct{}, changed func()) {
 			continue
 		}
 
-		log.Printf("[cert_manager] Reading Kubernetes TLS Secrets failed, retrying in %s: %v", retry, err)
+		log.Printf("[cert_manager] Reading Kubernetes TLS Secrets in %s failed, retrying in %s: %v", k.describe(), retry, err)
 		select {
 		case <-time.After(retry):
 		case <-ctx.Done():

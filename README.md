@@ -416,6 +416,7 @@ The container runs `flowguard run` with these options:
 | `--no-redirect` | Do not set up `iptables` redirects. |
 | `--bind` | The pod's IP address, from the `status.podIP` field. |
 | `--kubernetes-certificates` | Load the certificates from the cluster's TLS Secrets. |
+| `--kubernetes-namespaces` | Optional. Read the TLS Secrets of these namespaces only, comma-separated, such as `shop,blog`. |
 | `--upstream-address` | Address of the ingress controller, `127.0.0.1` in the same pod. Requires the `headers` client IP mode, which is the default. |
 | `--upstream-http-port`, `--upstream-https-port` | Ports the ingress controller listens on in the pod, instead of 80 and 443. |
 
@@ -433,7 +434,15 @@ server is unreachable, FlowGuard keeps the certificates it has.
 
 FlowGuard uses the service account of the pod, which must be allowed to `list`
 and `watch` Secrets in all namespaces. Traefik's ClusterRole already allows
-that when it watches all namespaces, which is the chart's default. Certificates
+that when it watches all namespaces, which is the chart's default.
+
+To keep the service account out of the Secrets of other namespaces, pass
+`--kubernetes-namespaces` with the namespaces that hold your certificates.
+FlowGuard then lists and watches the Secrets of each of them separately, so a
+Role and RoleBinding in each namespace is enough. Hosts whose certificate is in
+another namespace get the default certificate. A namespace that cannot be read,
+for example because it was deleted together with its Role, is logged and tried
+again, and does not hold back the certificates of the others. Certificates
 that the ingress controller keeps elsewhere, such as Traefik's own ACME
 storage, are not in Secrets: use `host.acme_path` or `host.cert_path` for
 those.

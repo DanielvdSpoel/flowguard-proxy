@@ -47,6 +47,9 @@ type Config struct {
 	// KubernetesCertificates loads the certificates from the cluster's TLS
 	// Secrets instead of from files.
 	KubernetesCertificates bool
+	// KubernetesNamespaces limits KubernetesCertificates to the TLS Secrets
+	// of these namespaces. Empty reads all namespaces.
+	KubernetesNamespaces   []string
 	Updater                *updater.Updater
 	// Fail2Ban replaces the default Fail2Ban manager, mainly for tests.
 	Fail2Ban *fail2ban.Manager
@@ -175,6 +178,7 @@ func NewManager(configMgr *config.Manager, cfg *Config) (*Manager, error) {
 		if err != nil {
 			return nil, fmt.Errorf("load certificates from Kubernetes: %w", err)
 		}
+		kubernetesCertificates.Namespaces = cfg.KubernetesNamespaces
 	}
 
 	pm = &Manager{
