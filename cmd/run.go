@@ -31,6 +31,7 @@ var (
 	upstreamHTTPPort     string
 	upstreamHTTPSPort    string
 	kubernetesCerts      bool
+	kubernetesNamespaces []string
 	shutdownTimeout      time.Duration
 	logFile              string
 )
@@ -69,6 +70,7 @@ func init() {
 	runCmd.Flags().StringVar(&upstreamHTTPPort, "upstream-http-port", "", "Port of the backend for HTTP (default: 80)")
 	runCmd.Flags().StringVar(&upstreamHTTPSPort, "upstream-https-port", "", "Port of the backend for HTTPS (default: 443)")
 	runCmd.Flags().BoolVar(&kubernetesCerts, "kubernetes-certificates", false, "Load certificates from the cluster's TLS Secrets, using the pod's service account")
+	runCmd.Flags().StringSliceVar(&kubernetesNamespaces, "kubernetes-namespaces", nil, "Comma-separated namespaces to read TLS Secrets from with --kubernetes-certificates (default: all namespaces)")
 	runCmd.Flags().DurationVar(&shutdownTimeout, "shutdown-timeout", proxy.DefaultShutdownTimeout, "How long to let in-flight requests finish on shutdown before closing remaining connections, including WebSockets")
 	runCmd.Flags().StringVar(&logFile, "log-file", "", "Log to this file with size-capped rotation instead of stderr (for hosts without systemd)")
 }
@@ -87,6 +89,9 @@ func runProxy() {
 
 	if err := validateUpstreamFlags(); err != nil {
 		log.Fatalf("[proxy] %v", err)
+	}
+	if len(kubernetesNamespaces) > 0 && !kubernetesCerts {
+		log.Fatalf("[proxy] --kubernetes-namespaces requires --kubernetes-certificates")
 	}
 
 	// Download the configuration on hosts that are set up with a host key in
@@ -137,6 +142,7 @@ func runProxy() {
 		UpstreamHTTPSPort:    upstreamHTTPSPort,
 
 		KubernetesCertificates: kubernetesCerts,
+		KubernetesNamespaces:   kubernetesNamespaces,
 
 		Updater:         u,
 		ShutdownTimeout: shutdownTimeout,

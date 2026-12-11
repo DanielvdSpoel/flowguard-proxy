@@ -55,7 +55,7 @@ type Manager struct {
 	nginxCertFiles    []string                              // List of certificate files referenced in NGINX config
 	nginxConfigFiles  []string                              // List of NGINX config files to watch
 	nginxConfigLoaded bool                                  // True when the configured NGINX config was read successfully
-	kubernetes        *kubernetesSecrets                    // TLS Secrets of the cluster, when configured
+	kubernetes        *kubernetesSecretSet                  // TLS Secrets of the cluster, when configured
 }
 
 // New creates a new certificate manager
@@ -78,7 +78,7 @@ func New(config Config) *Manager {
 	}
 
 	if config.Kubernetes != nil {
-		secrets, err := newKubernetesSecrets(*config.Kubernetes)
+		secrets, err := newKubernetesSecretSet(*config.Kubernetes)
 		if err != nil {
 			log.Printf("[cert_manager] Kubernetes TLS Secrets are unavailable: %v", err)
 		} else {
@@ -128,7 +128,7 @@ func (cm *Manager) NginxConfigLoaded() bool {
 }
 
 // KubernetesSynced reports whether the cluster's TLS Secrets were read
-// successfully at least once.
+// successfully at least once; with namespaces, those of at least one of them.
 func (cm *Manager) KubernetesSynced() bool {
 	return cm.kubernetes != nil && cm.kubernetes.isSynced()
 }

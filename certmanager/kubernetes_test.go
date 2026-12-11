@@ -7,13 +7,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
-// fakeKubernetesAPI serves /api/v1/secrets as a list and as a watch whose
-// events the test sends.
+// fakeKubernetesAPI serves /api/v1/secrets and
+// /api/v1/namespaces/<namespace>/secrets as a list and as a watch whose events
+// the test sends.
 type fakeKubernetesAPI struct {
 	t      *testing.T
 	server *httptest.Server
@@ -23,7 +25,13 @@ type fakeKubernetesAPI struct {
 	secrets  []kubernetesSecret
 	pageSize int
 	lists    int
-	events   chan kubernetesWatchEvent
+	// paths counts the requests per path.
+	paths map[string]int
+	// events holds the watch events per namespace; "" is the cluster-wide
+	// watch.
+	events map[string]chan kubernetesWatchEvent
+	// forbidden namespaces answer 403, like a namespace without a Role.
+	forbidden map[string]bool
 	// expired makes the next watch fail with 410 Gone.
 	expired bool
 }
@@ -31,7 +39,13 @@ type fakeKubernetesAPI struct {
 func newFakeKubernetesAPI(t *testing.T) *fakeKubernetesAPI {
 	t.Helper()
 
-	api := &fakeKubernetesAPI{t: t, token: "test-token", events: make(chan kubernetesWatchEvent, 8)}
+	api := &fakeKubernetesAPI{
+		t:         t,
+		token:     "test-token",
+		paths:     make(map[string]int),
+		events:    make(map[string]chan kubernetesWatchEvent),
+		forbidden: make(map[string]bool),
+	}
 	api.server = httptest.NewServer(http.HandlerFunc(api.handle))
 	t.Cleanup(api.server.Close)
 	return api
@@ -47,14 +61,46 @@ func (a *fakeKubernetesAPI) config(t *testing.T) *KubernetesConfig {
 	return &KubernetesConfig{APIServer: a.server.URL, TokenPath: tokenPath}
 }
 
+// eventsFor returns the watch events of a namespace, or of the cluster-wide
+// watch for "".
+func (a *fakeKubernetesAPI) eventsFor(namespace string) chan kubernetesWatchEvent {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.events[namespace] == nil {
+		a.events[namespace] = make(chan kubernetesWatchEvent, 8)
+	}
+	return a.events[namespace]
+}
+
 func (a *fakeKubernetesAPI) handle(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/api/v1/secrets" {
+	namespace, namespaced := strings.CutPrefix(r.URL.Path, "/api/v1/namespaces/")
+	if namespaced {
+		var found bool
+		namespace, found = strings.CutSuffix(namespace, "/secrets")
+		if !found || namespace == "" || strings.Contains(namespace, "/") {
+			http.NotFound(w, r)
+			return
+		}
+	} else if r.URL.Path == "/api/v1/secrets" {
+		namespace = ""
+	} else {
 		http.NotFound(w, r)
 		return
 	}
+
+	a.mu.Lock()
+	a.paths[r.URL.Path]++
+	forbidden := a.forbidden[namespace]
+	a.mu.Unlock()
+
 	if r.Header.Get("Authorization") != "Bearer "+a.token {
 		w.WriteHeader(http.StatusUnauthorized)
 		_ = json.NewEncoder(w).Encode(kubernetesStatus{Code: http.StatusUnauthorized, Message: "Unauthorized"})
+		return
+	}
+	if forbidden {
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(kubernetesStatus{Code: http.StatusForbidden, Message: "secrets is forbidden"})
 		return
 	}
 	if got := r.URL.Query().Get("fieldSelector"); got != "type=kubernetes.io/tls" {
@@ -62,7 +108,7 @@ func (a *fakeKubernetesAPI) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.URL.Query().Get("watch") == "true" {
-		a.watch(w, r)
+		a.watch(w, r, namespace)
 		return
 	}
 
@@ -74,18 +120,24 @@ func (a *fakeKubernetesAPI) handle(w http.ResponseWriter, r *http.Request) {
 	if next := r.URL.Query().Get("continue"); next != "" {
 		fmt.Sscan(next, &start)
 	}
-	end := len(a.secrets)
+	var items []kubernetesSecret
+	for _, secret := range a.secrets {
+		if namespace == "" || secret.Metadata.Namespace == namespace {
+			items = append(items, secret)
+		}
+	}
+	end := len(items)
 	var list kubernetesSecretList
 	if a.pageSize > 0 && start+a.pageSize < end {
 		end = start + a.pageSize
 		list.Metadata.Continue = fmt.Sprint(end)
 	}
 	list.Metadata.ResourceVersion = "100"
-	list.Items = a.secrets[start:end]
+	list.Items = items[start:end]
 	_ = json.NewEncoder(w).Encode(list)
 }
 
-func (a *fakeKubernetesAPI) watch(w http.ResponseWriter, r *http.Request) {
+func (a *fakeKubernetesAPI) watch(w http.ResponseWriter, r *http.Request, namespace string) {
 	a.mu.Lock()
 	expired := a.expired
 	a.expired = false
@@ -96,11 +148,12 @@ func (a *fakeKubernetesAPI) watch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	events := a.eventsFor(namespace)
 	w.WriteHeader(http.StatusOK)
 	w.(http.Flusher).Flush()
 	for {
 		select {
-		case event := <-a.events:
+		case event := <-events:
 			_ = json.NewEncoder(w).Encode(event)
 			w.(http.Flusher).Flush()
 		case <-r.Context().Done():
@@ -109,9 +162,16 @@ func (a *fakeKubernetesAPI) watch(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// send sends an event to the cluster-wide watch.
 func (a *fakeKubernetesAPI) send(eventType string, secret kubernetesSecret) {
+	a.sendTo("", eventType, secret)
+}
+
+// sendTo sends an event to the watch of one namespace, or to the cluster-wide
+// watch for "".
+func (a *fakeKubernetesAPI) sendTo(watch, eventType string, secret kubernetesSecret) {
 	object, _ := json.Marshal(secret)
-	a.events <- kubernetesWatchEvent{Type: eventType, Object: object}
+	a.eventsFor(watch) <- kubernetesWatchEvent{Type: eventType, Object: object}
 }
 
 func testTLSSecret(t *testing.T, namespace, name, hostname string) kubernetesSecret {
@@ -232,7 +292,7 @@ func TestKubernetesSecretsUnreadableAtStartup(t *testing.T) {
 }
 
 func TestKubernetesApplyIgnoresUnchangedCertificates(t *testing.T) {
-	secrets, err := newKubernetesSecrets(KubernetesConfig{APIServer: "https://kubernetes.invalid"})
+	secrets, err := newKubernetesSecrets(KubernetesConfig{APIServer: "https://kubernetes.invalid"}, "")
 	if err != nil {
 		t.Fatalf("newKubernetesSecrets: %v", err)
 	}
@@ -253,5 +313,76 @@ func TestKubernetesApplyIgnoresUnchangedCertificates(t *testing.T) {
 	}
 	if secrets.resourceVersion != "303" {
 		t.Errorf("resourceVersion = %q, want 303", secrets.resourceVersion)
+	}
+}
+
+func TestKubernetesSecretsOnlyListedNamespaces(t *testing.T) {
+	api := newFakeKubernetesAPI(t)
+	api.secrets = []kubernetesSecret{
+		testTLSSecret(t, "shop", "shop-tls", "shop.example.com"),
+		testTLSSecret(t, "blog", "blog-tls", "blog.example.com"),
+		testTLSSecret(t, "internal", "internal-tls", "internal.example.com"),
+	}
+
+	config := api.config(t)
+	config.Namespaces = []string{"shop", " blog", "shop", ""}
+	manager := New(Config{Kubernetes: config})
+	t.Cleanup(manager.Stop)
+
+	if !manager.KubernetesSynced() {
+		t.Fatal("KubernetesSynced() = false after a successful list")
+	}
+	waitForCertificates(t, manager, []string{"shop.example.com", "blog.example.com"}, []string{"internal.example.com"})
+
+	// Each namespace has its own watch.
+	api.sendTo("blog", "ADDED", testTLSSecret(t, "blog", "news-tls", "news.example.com"))
+	api.sendTo("shop", "DELETED", testTLSSecret(t, "shop", "shop-tls", "shop.example.com"))
+	waitForCertificates(t, manager, []string{"blog.example.com", "news.example.com"}, []string{"shop.example.com"})
+
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if got := api.paths["/api/v1/secrets"]; got != 0 {
+		t.Errorf("read the Secrets of all namespaces %d times, want 0", got)
+	}
+	for _, namespace := range []string{"shop", "blog"} {
+		if got := api.paths["/api/v1/namespaces/"+namespace+"/secrets"]; got == 0 {
+			t.Errorf("never read the Secrets of namespace %s", namespace)
+		}
+	}
+	if got := api.paths["/api/v1/namespaces/internal/secrets"]; got != 0 {
+		t.Errorf("read the Secrets of namespace internal %d times, want 0", got)
+	}
+}
+
+func TestKubernetesSecretsUnreadableNamespaceDoesNotBlockOthers(t *testing.T) {
+	api := newFakeKubernetesAPI(t)
+	api.secrets = []kubernetesSecret{
+		testTLSSecret(t, "shop", "shop-tls", "shop.example.com"),
+		testTLSSecret(t, "gone", "gone-tls", "gone.example.com"),
+	}
+	api.forbidden["gone"] = true
+
+	config := api.config(t)
+	config.Namespaces = []string{"gone", "shop"}
+	manager := New(Config{Kubernetes: config})
+	t.Cleanup(manager.Stop)
+
+	if !manager.KubernetesSynced() {
+		t.Fatal("KubernetesSynced() = false although one namespace was read")
+	}
+	waitForCertificates(t, manager, []string{"shop.example.com"}, []string{"gone.example.com"})
+
+	// Once the namespace can be read, its certificates are served.
+	api.mu.Lock()
+	api.forbidden["gone"] = false
+	api.mu.Unlock()
+	waitForCertificates(t, manager, []string{"shop.example.com", "gone.example.com"}, nil)
+}
+
+func TestKubernetesSecretSetRejectsInvalidNamespaces(t *testing.T) {
+	for _, namespaces := range [][]string{{"shop/../kube-system"}, {"", " "}} {
+		if _, err := newKubernetesSecretSet(KubernetesConfig{APIServer: "https://kubernetes.invalid", Namespaces: namespaces}); err == nil {
+			t.Errorf("newKubernetesSecretSet(%q) succeeded, want an error", namespaces)
+		}
 	}
 }
