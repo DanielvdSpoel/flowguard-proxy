@@ -17,7 +17,51 @@ release.
 - `flowguard run` now downloads the configuration with the host key in `FLOWGUARD_KEY` when the configuration file does not exist yet or belongs to another key, so containers need no `flowguard setup`.
 - Added `--upstream-address`, `--upstream-http-port` and `--upstream-https-port` to `flowguard run`, for a backend that shares FlowGuard's network namespace but not ports 80 and 443.
 
+## [0.34.0]
+
+### Performance
+
+- Rules that match the client or proxy IP against a list of addresses and CIDRs now take the same time however long the list is. Before, every request parsed each listed address again, which took about 70 µs per request for a rule with 1,000 CIDRs.
+- Rules with an `in` or `not-in` list now take the same time however long the list is. Case-insensitive lists were slowest: every request lowercased each listed value again, about 37 µs per request for 1,000 values.
+- FlowGuard now reuses the 32 KiB buffer it copies each response body through, instead of allocating a new one for every response. This cuts memory allocated per proxied request from about 42 KiB to 10 KiB, which means less garbage collection under load.
+- Fail2Ban bans and unbans now take the same time however many addresses a jail holds. Before, every ban or unban rebuilt the whole jail, about 9 ms for a jail of 100,000 addresses, and requests waited for it to finish before their jails were checked.
+- Requests no longer wait while a changed or removed log sink sends its last entries. Rotating a sink's credentials or removing it held up every request until the sink finished, up to 10 seconds with a slow log endpoint.
+- Behavior tracking no longer stalls requests while it removes clients and fingerprints that went quiet. Before, every 1024th request scanned all tracked clients, and once a second a request recounted every IP address seen with a fingerprint, while all other requests waited. With 45,000 tracked clients this took up to about 4 ms; the slowest requests now take about 20 µs, and twice as many requests get through on 8 cores.
+- A configuration change that leaves the IP lists unchanged, such as editing a rule, no longer reloads every IP list. Before, FlowGuard reread and rebuilt each list from its cache and briefly held two copies of every list in memory, about 40 ms for four lists of 100,000 entries, or a download when a list's cache had expired. Lists from a local file are still reread, so they keep picking up edits to the file, URL lists without a refresh interval are still fetched again once their cache expires, and a list that failed to load is still retried.
+- Requests in transparent upstream mode, the default, no longer slow down as more clients connect. Before, every request checked each pooled client connection for expiry while all other requests waited, about 16 µs per request with the default maximum of 4,096 clients, which capped FlowGuard at about 43,000 requests per second. It now takes about 0.14 µs.
+- FlowGuard now resumes TLS sessions with an HTTPS web server instead of doing a full handshake for every new connection. In transparent upstream mode every new visitor gets a new connection, so this saves about 1 ms of CPU per new visitor with an RSA certificate on the web server (1.5 ms down to 0.5 ms); with an ECDSA certificate the gain is small. Web servers with TLS session tickets turned off are unaffected.
+- Path normalization now returns a path that needs no normalization as it is, which most request paths are. It ran at least twice per request plus once per path condition, and took about 0.44 µs and 16 allocations each time; it now takes about 0.02 µs without allocating.
+- The FlowGuard log sink now sends each log entry as it was encoded for the request, instead of decoding and encoding it again to read its timestamp, and reuses its compressors. Preparing 100 log entries now takes about 0.8 ms instead of 2.5 ms, with about 760 allocations instead of 21,000. Log entries in every sink, including log files, now contain `<`, `>` and `&` as they are instead of as `\u003c`, `\u003e` and `\u0026`.
+- HTTP/3 handshake fingerprints are now kept for at most 10 seconds and at most 100,000 handshakes, instead of 10 minutes without a limit, and only for handshakes FlowGuard accepts. When the limit is reached, a new fingerprint replaces an arbitrary one, so a flood cannot keep fingerprints of real visitors out. A flood of HTTP/3 handshakes that never finish, such as from spoofed addresses, used about 180 MB per million handshakes; it now uses at most about 13 MB. Plain HTTP requests also no longer look up a fingerprint they cannot have, which took about 0.1 µs per request.
+- ASN and country lookups now reuse records they decoded before, since many addresses share a record. A lookup, done once or twice per request, now takes about 0.04 µs instead of 0.3 µs, without allocating.
+- Rule conditions on the host, registrable domain, path, query parameters and cookies now share the value derived from the request, instead of each condition parsing the request again. A set of 12 typical rules now takes about 1.4 µs per request instead of 2.3 µs, and the saving grows with each such condition.
+- A certificate change now parses only the certificates that changed. Before, every change, such as a renewal, parsed every certificate on the host again: about 75 ms of CPU and 18 MB of allocations for 500 RSA certificates, often several times per renewal. Unchanged certificates are now reused, which takes about 9 ms and 2.4 MB. Traefik ACME certificates are still parsed again.
+- In transparent upstream mode, each client now keeps up to 8 idle connections per site to the web server instead of 2, so a burst of parallel requests, such as a page load over HTTP/2, reuses its connections on the next burst. In a test of 20 bursts of 8 requests from one client, FlowGuard opened 8 connections instead of 122. The new `server.upstream.transparent.max_idle_conns_per_client` setting changes the limit. The web server's own keep-alive timeout still closes idle connections.
+- The Loki and OpenObserve log sinks now flatten each log entry in one pass over its encoding, instead of decoding it, flattening it and encoding it again. A log line now takes about 3 µs instead of 17 µs, with 32 allocations instead of 241. Fields within a flattened entry now keep the order of the log entry instead of being sorted, and large numbers are sent exactly instead of rounded.
+- Removing repeated response header values no longer builds a lookup table for every header with more than one value, such as `Set-Cookie`, when no value repeats. This saves about 0.2 µs and 4 allocations on a typical response.
+- Recording which rule matched a request, and whether it was rate limited, blocked or challenged, no longer copies the request and adds layers to its context for every matching rule. With three matching log rules this cuts about 0.6 µs and 21 allocations per request, and later lookups no longer slow down with each matching rule.
+- Verifying a solved challenge no longer scans every challenge solved in the last minutes for expired ones; that now happens at most every 10 seconds. With 12,000 recently solved challenges, a verification now takes about 0.2 µs instead of 70 µs.
+- Certificate lookups during the TLS handshake now take the same time no matter how many hostnames are loaded. Before, every handshake checked each loaded hostname for a matching wildcard, which slowed handshakes on hosts with thousands of hostnames.
+
+### Fixed
+
+- Fixed an expired certificate being impossible to renew through FlowGuard with an ACME HTTP-01 challenge that the web server redirects to HTTPS. FlowGuard skipped expired certificates, so the handshake for that site failed with a TLS `internal_error` and the challenge never reached the web server. FlowGuard now serves the expired certificate, as the web server itself would, and Let's Encrypt completes the handshake without validating it. A valid certificate for the site, and then a valid certificate for `host.default_hostname`, are still served before an expired one.
+- Fixed `rule.took_us` in request logs always being 0. It recorded the end of the middleware before any of it ran; it now holds the time from when FlowGuard received the request until it passed it to the web server, and is left out for requests FlowGuard answered itself, such as blocked ones.
+- Fixed FlowGuard never loading a refreshed IP database. A refreshed download replaces the file at the same path, which FlowGuard took to mean nothing changed, so it kept using the ASN and country data it loaded at startup until it restarted, and kept the replaced file on disk.
+- Fixed FlowGuard accepting a resumed TLS session for a hostname whose certificate was removed, for up to 7 days. A browser that had visited the site, such as a tenant deleted in Ploi, got a `Bad Gateway` error from FlowGuard instead of the connection error it gets from the web server. FlowGuard now rejects the connection the same way it rejects one for a hostname it never had a certificate for. On a server with a default hostname, it serves the default certificate in a new TLS session instead.
+
+## [0.33.5]
+
+The 0.33.4 release failed its build and was never published, so this release ships its changes.
+
+### Added
+
+- `flowguard network inspect` now warns when a public address on the host is not a bind address. FlowGuard only redirects traffic for its bind addresses, so a web server listening on a wildcard address still accepts connections to the others directly, bypassing FlowGuard. The suggestion includes the `flowguard setup --bind` command that adds them.
+- `flowguard network inspect` now lists the host's non-public addresses that FlowGuard does not listen on (private, carrier-grade NAT, and IPv6 unique local), with the interface that holds each and a hint when it looks like Tailscale, Docker, WireGuard, ZeroTier, a VM bridge, or a DigitalOcean reserved IP anchor. The internet usually cannot reach them, but a web server listening on a wildcard address accepts connections to them without FlowGuard, so you can check who can reach them.
+
 ## [0.33.4]
+
+The release of this version failed its build and was never published. Its changes ship in 0.33.5.
 
 ### Added
 
@@ -846,7 +890,9 @@ _No source changes; this release republishes 0.3.5._
 
 _Initial release._
 
-[Unreleased]: https://github.com/chieftools/flowguard-proxy/compare/v0.33.4...HEAD
+[Unreleased]: https://github.com/chieftools/flowguard-proxy/compare/v0.34.0...HEAD
+[0.34.0]: https://github.com/chieftools/flowguard-proxy/releases/tag/v0.34.0
+[0.33.5]: https://github.com/chieftools/flowguard-proxy/releases/tag/v0.33.5
 [0.33.4]: https://github.com/chieftools/flowguard-proxy/releases/tag/v0.33.4
 [0.33.3]: https://github.com/chieftools/flowguard-proxy/releases/tag/v0.33.3
 [0.33.2]: https://github.com/chieftools/flowguard-proxy/releases/tag/v0.33.2

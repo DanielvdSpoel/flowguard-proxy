@@ -9,8 +9,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -191,9 +194,11 @@ func TestGetTLSConfigHandshakePolicy(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			serverConfig := (&Manager{}).GetTlsConfig()
-			serverConfig.GetCertificate = nil
-			serverConfig.Certificates = []tls.Certificate{*tt.certificate}
+			manager := &Manager{hostnameCache: make(map[string][]*certificateWithMetadata)}
+			manager.hostnameCache["edge.test"] = []*certificateWithMetadata{
+				manager.extractCertificateMetadata(tt.certificate, "edge.test.pem", []string{"edge.test"}),
+			}
+			serverConfig := manager.GetTlsConfig()
 
 			clientConfig := &tls.Config{
 				CipherSuites:       tt.cipherSuites,
@@ -250,6 +255,169 @@ func performTLSHandshake(t *testing.T, serverConfig, clientConfig *tls.Config) (
 	clientErr := client.Handshake()
 	serverErr := <-serverResult
 	return client.ConnectionState(), clientErr, serverErr
+}
+
+func TestGetTLSConfigRejectsSessionResumptionAfterCertificateRemoval(t *testing.T) {
+	tests := []struct {
+		name    string
+		version uint16
+	}{
+		{name: "TLS 1.2", version: tls.VersionTLS12},
+		{name: "TLS 1.3", version: tls.VersionTLS13},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			certDir := t.TempDir()
+			certFile := filepath.Join(certDir, "tenant.test.pem")
+			writeCombinedPEM(t, certFile, createSelfSignedRSACert(t, "tenant.test", time.Now().Add(time.Hour)))
+
+			manager := &Manager{config: Config{CertPath: certDir}}
+			manager.loadAllCertificates(false)
+			serverConfig := manager.GetTlsConfig()
+
+			clientConfig := &tls.Config{
+				ClientSessionCache: tls.NewLRUClientSessionCache(1),
+				InsecureSkipVerify: true,
+				MinVersion:         tt.version,
+				MaxVersion:         tt.version,
+				ServerName:         "tenant.test",
+			}
+
+			if state, err := performLoopbackTLSHandshake(t, serverConfig, clientConfig); err != nil || state.DidResume {
+				t.Fatalf("first handshake: resumed %v, error %v; want a full handshake", state.DidResume, err)
+			}
+			if state, err := performLoopbackTLSHandshake(t, serverConfig, clientConfig); err != nil || !state.DidResume {
+				t.Fatalf("second handshake: resumed %v, error %v; want a resumed session", state.DidResume, err)
+			}
+
+			if err := os.Remove(certFile); err != nil {
+				t.Fatalf("remove certificate: %v", err)
+			}
+			manager.loadAllCertificates(false)
+
+			if state, err := performLoopbackTLSHandshake(t, serverConfig, clientConfig); err == nil {
+				t.Fatalf("handshake after certificate removal succeeded (resumed %v); want it rejected", state.DidResume)
+			}
+		})
+	}
+}
+
+func TestGetTLSConfigServesTheDefaultCertificateWithoutResumptionAfterCertificateRemoval(t *testing.T) {
+	certDir := t.TempDir()
+	tenantFile := filepath.Join(certDir, "tenant.test.pem")
+	writeCombinedPEM(t, tenantFile, createSelfSignedRSACert(t, "tenant.test", time.Now().Add(time.Hour)))
+	writeCombinedPEM(t, filepath.Join(certDir, "default.test.pem"), createSelfSignedRSACert(t, "default.test", time.Now().Add(time.Hour)))
+
+	manager := &Manager{config: Config{CertPath: certDir, DefaultHostname: "default.test"}}
+	manager.loadAllCertificates(false)
+	serverConfig := manager.GetTlsConfig()
+	clientConfig := &tls.Config{
+		ClientSessionCache: tls.NewLRUClientSessionCache(1),
+		InsecureSkipVerify: true,
+		ServerName:         "tenant.test",
+	}
+
+	if _, err := performLoopbackTLSHandshake(t, serverConfig, clientConfig); err != nil {
+		t.Fatalf("first handshake: %v", err)
+	}
+	if state, err := performLoopbackTLSHandshake(t, serverConfig, clientConfig); err != nil || !state.DidResume {
+		t.Fatalf("second handshake: resumed %v, error %v; want a resumed session", state.DidResume, err)
+	}
+
+	if err := os.Remove(tenantFile); err != nil {
+		t.Fatalf("remove certificate: %v", err)
+	}
+	manager.loadAllCertificates(false)
+
+	state, err := performLoopbackTLSHandshake(t, serverConfig, clientConfig)
+	if err != nil {
+		t.Fatalf("handshake after certificate removal: %v", err)
+	}
+	if state.DidResume {
+		t.Fatal("expected the session not to be resumed after the certificate was removed")
+	}
+	if len(state.PeerCertificates) == 0 || state.PeerCertificates[0].Subject.CommonName != "default.test" {
+		t.Fatal("expected the default certificate after the certificate was removed")
+	}
+}
+
+// An ACME HTTP-01 challenge that the web server redirects to HTTPS needs the
+// handshake to complete with the expired certificate, or the certificate can
+// never be renewed. Let's Encrypt does not validate it after a redirect.
+func TestGetTLSConfigServesAnExpiredCertificateUntilItIsRenewed(t *testing.T) {
+	certDir := t.TempDir()
+	certFile := filepath.Join(certDir, "tenant.test.pem")
+	expired := createSelfSignedRSACert(t, "tenant.test", time.Now().Add(-24*time.Hour))
+	writeCombinedPEM(t, certFile, expired)
+
+	manager := &Manager{config: Config{CertPath: certDir}}
+	manager.loadAllCertificates(false)
+	if got := manager.HostnameCount(); got != 0 {
+		t.Fatalf("HostnameCount() = %d, want expired certificates not counted", got)
+	}
+	serverConfig := manager.GetTlsConfig()
+	clientConfig := &tls.Config{InsecureSkipVerify: true, ServerName: "tenant.test"}
+
+	state, err := performLoopbackTLSHandshake(t, serverConfig, clientConfig)
+	if err != nil {
+		t.Fatalf("handshake with only an expired certificate: %v", err)
+	}
+	if len(state.PeerCertificates) == 0 || !state.PeerCertificates[0].NotAfter.Equal(expired.Leaf.NotAfter) {
+		t.Fatal("expected the expired certificate to be served")
+	}
+
+	renewed := createSelfSignedRSACert(t, "tenant.test", time.Now().Add(90*24*time.Hour))
+	writeCombinedPEM(t, certFile, renewed)
+	manager.loadAllCertificates(false)
+
+	state, err = performLoopbackTLSHandshake(t, serverConfig, clientConfig)
+	if err != nil {
+		t.Fatalf("handshake after renewal: %v", err)
+	}
+	if len(state.PeerCertificates) == 0 || !state.PeerCertificates[0].NotAfter.Equal(renewed.Leaf.NotAfter) {
+		t.Fatal("expected the renewed certificate to be served")
+	}
+
+	clientConfig.ServerName = "other.test"
+	if _, err := performLoopbackTLSHandshake(t, serverConfig, clientConfig); err == nil {
+		t.Fatal("expected a handshake for a hostname without any certificate to fail")
+	}
+}
+
+// performLoopbackTLSHandshake completes a handshake over TCP and reads one
+// byte from the server, so the client also processes TLS 1.3 session tickets.
+func performLoopbackTLSHandshake(t *testing.T, serverConfig, clientConfig *tls.Config) (tls.ConnectionState, error) {
+	t.Helper()
+
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", serverConfig)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = conn.Write([]byte{1})
+	}()
+
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", listener.Addr().String(), clientConfig)
+	if err != nil {
+		return tls.ConnectionState{}, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+		return conn.ConnectionState(), err
+	}
+
+	return conn.ConnectionState(), nil
 }
 
 // Create a CA-signed ECDSA certificate
@@ -434,6 +602,7 @@ func TestGetCertificateForHostnameFallsBackWhenMatchesAreExpired(t *testing.T) {
 	expiredWildcardCert := createWildcardCert(t, "legacy.test", now.Add(-time.Hour), true)
 	validExactCert := createSelfSignedRSACert(t, "active.test", now.Add(24*time.Hour))
 	expiredDefaultCert := createSelfSignedRSACert(t, "expired-fallback.test", now.Add(-time.Hour))
+	recentlyExpiredCert := createSelfSignedRSACert(t, "retired.test", now.Add(-time.Minute))
 
 	metadata := func(cert *tls.Certificate, path string) *certificateWithMetadata {
 		return &certificateWithMetadata{
@@ -450,6 +619,7 @@ func TestGetCertificateForHostnameFallsBackWhenMatchesAreExpired(t *testing.T) {
 		hostname        string
 		defaultHostname string
 		hostnameCache   map[string][]*certificateWithMetadata
+		expiredCache    map[string][]*certificateWithMetadata
 		want            *tls.Certificate
 	}{
 		{
@@ -483,12 +653,68 @@ func TestGetCertificateForHostnameFallsBackWhenMatchesAreExpired(t *testing.T) {
 			want: validExactCert,
 		},
 		{
-			name:            "expired match and expired default return nil",
+			name:            "expired match is preferred over expired default",
 			hostname:        "retired.test",
 			defaultHostname: "expired-fallback.test",
 			hostnameCache: map[string][]*certificateWithMetadata{
 				"retired.test":          {metadata(expiredExactCert, "/certs/retired.pem")},
 				"expired-fallback.test": {metadata(expiredDefaultCert, "/certs/expired-fallback.pem")},
+			},
+			want: expiredExactCert,
+		},
+		{
+			name:     "expired match is served without a default",
+			hostname: "retired.test",
+			expiredCache: map[string][]*certificateWithMetadata{
+				"retired.test": {metadata(expiredExactCert, "/certs/retired.pem")},
+			},
+			want: expiredExactCert,
+		},
+		{
+			name:     "expired wildcard match is served without a default",
+			hostname: "app.legacy.test",
+			expiredCache: map[string][]*certificateWithMetadata{
+				"*.legacy.test": {metadata(expiredWildcardCert, "/certs/legacy.pem")},
+			},
+			want: expiredWildcardCert,
+		},
+		{
+			name:            "expired default is served for an unknown hostname",
+			hostname:        "unknown.test",
+			defaultHostname: "expired-fallback.test",
+			expiredCache: map[string][]*certificateWithMetadata{
+				"expired-fallback.test": {metadata(expiredDefaultCert, "/certs/expired-fallback.pem")},
+			},
+			want: expiredDefaultCert,
+		},
+		{
+			name:            "valid default is preferred over expired match",
+			hostname:        "retired.test",
+			defaultHostname: "fallback.test",
+			hostnameCache: map[string][]*certificateWithMetadata{
+				"fallback.test": {metadata(defaultCert, "/certs/fallback.pem")},
+			},
+			expiredCache: map[string][]*certificateWithMetadata{
+				"retired.test": {metadata(expiredExactCert, "/certs/retired.pem")},
+			},
+			want: defaultCert,
+		},
+		{
+			name:     "most recently expired match is served",
+			hostname: "retired.test",
+			hostnameCache: map[string][]*certificateWithMetadata{
+				"retired.test": {metadata(recentlyExpiredCert, "/certs/retired-recent.pem")},
+			},
+			expiredCache: map[string][]*certificateWithMetadata{
+				"retired.test": {metadata(expiredExactCert, "/certs/retired.pem")},
+			},
+			want: recentlyExpiredCert,
+		},
+		{
+			name:     "unknown hostname without a default returns nil",
+			hostname: "unknown.test",
+			expiredCache: map[string][]*certificateWithMetadata{
+				"retired.test": {metadata(expiredExactCert, "/certs/retired.pem")},
 			},
 			want: nil,
 		},
@@ -499,10 +725,45 @@ func TestGetCertificateForHostnameFallsBackWhenMatchesAreExpired(t *testing.T) {
 			manager := &Manager{
 				config:        Config{DefaultHostname: tt.defaultHostname},
 				hostnameCache: tt.hostnameCache,
+				expiredCache:  tt.expiredCache,
 			}
 
 			if got := manager.GetCertificateForHostname(tt.hostname); got != tt.want {
 				t.Fatalf("GetCertificateForHostname(%q) returned %p, want %p", tt.hostname, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGetCertificateForHostnameMatchesWildcardsOneLabelDeep(t *testing.T) {
+	now := time.Now()
+	exactCert := createSelfSignedRSACert(t, "www.example.test", now.Add(24*time.Hour))
+	wildcardCert := createWildcardCert(t, "example.test", now.Add(24*time.Hour), true)
+
+	manager := &Manager{hostnameCache: make(map[string][]*certificateWithMetadata)}
+	for path, cert := range map[string]*tls.Certificate{"/certs/www.pem": exactCert, "/certs/wild.pem": wildcardCert} {
+		hostnames := manager.getCertificateHostnames(cert.Leaf)
+		metadata := manager.extractCertificateMetadata(cert, path, hostnames)
+		for _, name := range hostnames {
+			manager.hostnameCache[name] = append(manager.hostnameCache[name], metadata)
+		}
+	}
+
+	tests := map[string]*tls.Certificate{
+		"api.example.test": wildcardCert,
+		// Both certificates cover it, and wildcards are preferred
+		"www.example.test":     wildcardCert,
+		"a.api.example.test":   nil,
+		"example.test":         nil,
+		"api.other.test":       nil,
+		"localhost":            nil,
+		"":                     nil,
+		"api.example.test.com": nil,
+	}
+	for hostname, want := range tests {
+		t.Run(hostname, func(t *testing.T) {
+			if got := manager.GetCertificateForHostname(hostname); got != want {
+				t.Fatalf("GetCertificateForHostname(%q) returned %p, want %p", hostname, got, want)
 			}
 		})
 	}
@@ -737,5 +998,36 @@ func TestSelectBestCertificate(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReloadParsesOnlyChangedCertificates(t *testing.T) {
+	dir := t.TempDir()
+	keptPath := filepath.Join(dir, "kept.test.pem")
+	changedPath := filepath.Join(dir, "changed.test.pem")
+	removedPath := filepath.Join(dir, "removed.test.pem")
+	writeCombinedPEM(t, keptPath, createSelfSignedRSACert(t, "kept.test", time.Now().Add(time.Hour)))
+	writeCombinedPEM(t, changedPath, createSelfSignedRSACert(t, "changed.test", time.Now().Add(time.Hour)))
+	writeCombinedPEM(t, removedPath, createSelfSignedRSACert(t, "removed.test", time.Now().Add(time.Hour)))
+
+	manager := &Manager{config: Config{CertPath: dir}}
+	manager.loadAllCertificates(false)
+	kept := manager.GetCertificateForHostname("kept.test")
+	changed := manager.GetCertificateForHostname("changed.test")
+
+	writeCombinedPEM(t, changedPath, createSelfSignedRSACert(t, "changed.test", time.Now().Add(2*time.Hour)))
+	if err := os.Remove(removedPath); err != nil {
+		t.Fatalf("remove certificate: %v", err)
+	}
+	manager.loadAllCertificates(false)
+
+	if manager.GetCertificateForHostname("kept.test") != kept {
+		t.Fatal("expected the unchanged certificate to be reused")
+	}
+	if renewed := manager.GetCertificateForHostname("changed.test"); renewed == nil || renewed == changed {
+		t.Fatal("expected the replaced certificate to be parsed again")
+	}
+	if manager.GetCertificateForHostname("removed.test") != nil || len(manager.parsedCertificates) != 2 {
+		t.Fatalf("parsed certificates = %d, want the removed certificate dropped", len(manager.parsedCertificates))
 	}
 }
