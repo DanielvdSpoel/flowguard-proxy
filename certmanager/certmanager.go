@@ -943,12 +943,9 @@ func (cm *Manager) loadAllCertificates(verbose bool) {
 	// last known Secrets, so their certificates stay loaded.
 	if cm.kubernetes != nil {
 		for _, secret := range cm.kubernetes.snapshot() {
-			metadata, hostnames := cm.loadKubernetesSecret(secret, verbose)
-			if metadata == nil {
+			metadata, hostnames := cm.loadKubernetesSecret(&parser, secret, verbose)
+			if metadata == nil || !add(metadata, hostnames) {
 				continue
-			}
-			for _, name := range hostnames {
-				tempHostnameCache[name] = append(tempHostnameCache[name], metadata)
 			}
 			successCount++
 			fromKubernetes++
