@@ -17,6 +17,10 @@ release.
 - `flowguard run` now downloads the configuration with the host key in `FLOWGUARD_KEY` when the configuration file does not exist yet or belongs to another key, so containers need no `flowguard setup`.
 - Added `--upstream-address`, `--upstream-http-port` and `--upstream-https-port` to `flowguard run`, for a backend that shares FlowGuard's network namespace but not ports 80 and 443.
 
+### Fixed
+
+- `flowguard network inspect` no longer fails with "invalid bind address" when an IPv6 bind address is written in brackets, such as `[2001:db8::10]`. It also no longer suggests saving bind addresses that are already saved in another notation.
+
 ## [0.33.4]
 
 ### Added

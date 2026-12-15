@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"runtime"
@@ -41,10 +42,14 @@ type NetworkInspection struct {
 }
 
 func InspectNetwork(cfg *config.Config, bindAddrs []string) (NetworkInspection, error) {
+	// Every later check parses and compares these strings, so bring them into
+	// one notation first ("[2001:DB8::10]" and "2001:db8::10" are the same).
+	bindAddrs = normalizeBindAddresses(bindAddrs)
+	savedBindAddrs := normalizeBindAddresses(cfg.BindAddresses())
 	// Suggested commands must name bind addresses that are not saved yet.
-	unsavedBindAddrs := len(bindAddrs) > 0 && !sameAddresses(bindAddrs, cfg.BindAddresses())
+	unsavedBindAddrs := len(bindAddrs) > 0 && !sameAddresses(bindAddrs, savedBindAddrs)
 	if len(bindAddrs) == 0 {
-		bindAddrs = cfg.BindAddresses()
+		bindAddrs = savedBindAddrs
 	}
 	autoDetected := len(bindAddrs) == 0
 	if len(bindAddrs) == 0 {
@@ -200,6 +205,26 @@ func InspectNetwork(cfg *config.Config, bindAddrs []string) (NetworkInspection, 
 		}
 	}
 	return finish()
+}
+
+// normalizeBindAddresses returns the bind addresses in canonical notation:
+// IPv6 without brackets and in lower case, IPv4-mapped IPv6 as plain IPv4.
+// An address that does not parse is kept as given, so the checks that report
+// invalid bind addresses still see what the user typed.
+func normalizeBindAddresses(raw []string) []string {
+	if raw == nil {
+		return nil
+	}
+	normalized := make([]string, len(raw))
+	for i, address := range raw {
+		trimmed := strings.TrimSpace(address)
+		if addr, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(trimmed, "["), "]")); err == nil {
+			normalized[i] = addr.Unmap().String()
+		} else {
+			normalized[i] = address
+		}
+	}
+	return normalized
 }
 
 func sameAddresses(a, b []string) bool {
