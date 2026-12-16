@@ -67,6 +67,10 @@ jobs:
               exit 1
             fi
             TAGS="${VERSION} latest"
+            # The binary reports only A.B.C of an image-vA.B.C.N tag: FlowGuard's
+            # control panel turns request-log upload off for a four-part version
+            # (FORK.md, "Releases"). The image tag and label keep the fourth number.
+            BINARY_VERSION="$(printf '%s' "${VERSION}" | cut -d. -f1-3)"
           else
             VERSION="${GITHUB_REF_NAME}-${SHORT_SHA}"
             TAGS="${GITHUB_REF_NAME} sha-${SHORT_SHA}"
@@ -78,6 +82,7 @@ jobs:
           done
 
           printf 'IMAGE_VERSION=%s\n' "${VERSION}" >> "${GITHUB_ENV}"
+          printf 'BINARY_VERSION=%s\n' "${BINARY_VERSION:-${VERSION}}" >> "${GITHUB_ENV}"
           printf 'IMAGE_TAG_ARGS=%s\n' "${TAG_ARGS}" >> "${GITHUB_ENV}"
           echo "Publishing ${IMAGE} as: ${TAGS}"
 
@@ -93,7 +98,7 @@ jobs:
           # shellcheck disable=SC2086
           docker buildx build \
             --platform linux/amd64,linux/arm64 \
-            --build-arg "VERSION=${IMAGE_VERSION}" \
+            --build-arg "VERSION=${BINARY_VERSION}" \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --label "org.opencontainers.image.version=${IMAGE_VERSION}" \
