@@ -1,0 +1,105 @@
+# Keeps the fork close to chieftools/flowguard-proxy (FORK.md).
+#
+# Every Monday, and on demand: when upstream main has commits the fork lacks, it
+# merges them on the branch sync-upstream and opens a pull request, then starts
+# CI on that branch (a pull request opened with the workflow token starts no
+# workflows by itself). When the merge conflicts, the run fails and lists the
+# files; resolve them locally with bin/sync-upstream.sh.
+#
+# Opening the pull request needs Settings > Actions > General > "Allow GitHub
+# Actions to create and approve pull requests".
+name: Upstream sync
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: upstream-sync
+
+env:
+  UPSTREAM_URL: https://github.com/chieftools/flowguard-proxy.git
+  BRANCH: sync-upstream
+
+jobs:
+  sync:
+    name: Merge upstream main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream main
+        id: merge
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --quiet "${UPSTREAM_URL}" main:refs/remotes/upstream/main
+
+          behind="$(git rev-list --count HEAD..upstream/main)"
+          echo "behind=${behind}" >> "$GITHUB_OUTPUT"
+          if [ "${behind}" = 0 ]; then
+            echo "The fork already contains upstream main." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # A person may have pushed to the sync branch, for example to fix the
+          # build. Never overwrite that work.
+          if git fetch --quiet origin "${BRANCH}" 2>/dev/null; then
+            foreign="$(git log --format='%ae' HEAD..FETCH_HEAD --not upstream/main \
+              | grep -v -c 'github-actions\[bot\]' || true)"
+            if [ "${foreign}" != 0 ]; then
+              echo "The branch ${BRANCH} has commits by people; leaving it alone. Merge or close its pull request first." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+
+          if git merge --no-ff --no-edit -m "Merge upstream main (${behind} commits)" upstream/main; then
+            echo "clean=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          {
+            echo "## Upstream has ${behind} new commits, and merging them conflicts"
+            echo
+            git diff --name-only --diff-filter=U | sed 's/^/- /'
+            echo
+            echo 'Resolve them locally: `bin/sync-upstream.sh` (FORK.md).'
+          } >> "$GITHUB_STEP_SUMMARY"
+          git merge --abort
+          echo "::error::Merging upstream main conflicts; run bin/sync-upstream.sh locally (FORK.md)."
+          exit 1
+
+      - name: Push the branch and open the pull request
+        if: steps.merge.outputs.clean == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEHIND: ${{ steps.merge.outputs.behind }}
+        run: |
+          git push --force origin "HEAD:refs/heads/${BRANCH}"
+
+          title="Sync with upstream (${BEHIND} commits)"
+          body="Merges chieftools/flowguard-proxy main into the fork (.github/workflows/sync-upstream.yml).
+
+          $(git log --oneline HEAD^1..upstream/main | sed 's/^/- /')
+
+          Merge with **Create a merge commit**, never squash or rebase (FORK.md)."
+          if [ "$(gh pr view "${BRANCH}" --json state --jq .state 2>/dev/null)" = OPEN ]; then
+            gh pr edit "${BRANCH}" --title "${title}" --body "${body}"
+          else
+            gh pr create --base main --head "${BRANCH}" --title "${title}" --body "${body}"
+          fi
+
+          gh workflow run ci.yml --ref "${BRANCH}"
+          echo "Opened or updated the pull request for ${BEHIND} upstream commits; CI started." >> "$GITHUB_STEP_SUMMARY"
