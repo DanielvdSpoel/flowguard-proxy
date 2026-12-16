@@ -12,6 +12,7 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -185,15 +186,8 @@ func (s *Server) withJA4Fingerprint(r *http.Request) *http.Request {
 		}
 	}
 
-	localAddr, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
-	if localAddr == nil {
-		return r
-	}
-
-	if ja4 := s.fingerprints.Get(localAddr.String(), r.RemoteAddr); ja4 != "" {
-		return middleware.WithJA4Fingerprint(r, ja4)
-	}
-
+	// HTTP/3 connections carry their fingerprint in the connection context
+	// (see http3ConnContext), and plain HTTP has none.
 	return r
 }
 
@@ -228,10 +222,59 @@ func (s *Server) resetListenerState() {
 	s.udpOnce = sync.Once{}
 }
 
+// hasDuplicateHeaderValue reports whether a header value repeats. Headers
+// rarely have more than a few values, so comparing them pairwise is cheaper
+// than building a set.
+func hasDuplicateHeaderValue(values []string) bool {
+	if len(values) > 16 {
+		return len(uniqueHeaderValues(values)) < len(values)
+	}
+	for i := 1; i < len(values); i++ {
+		if slices.Contains(values[:i], values[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// uniqueHeaderValues returns values without repeats, in their original order.
+func uniqueHeaderValues(values []string) []string {
+	seen := make(map[string]bool, len(values))
+	unique := make([]string, 0, len(values))
+	for _, value := range values {
+		if !seen[value] {
+			seen[value] = true
+			unique = append(unique, value)
+		}
+	}
+	return unique
+}
+
+// reverseProxyBufferPool reuses the buffers response bodies are copied with,
+// which ReverseProxy otherwise allocates for every response.
+var reverseProxyBufferPool = &proxyBufferPool{}
+
+type proxyBufferPool struct {
+	pool sync.Pool
+}
+
+func (p *proxyBufferPool) Get() []byte {
+	if buffer, ok := p.pool.Get().(*[]byte); ok {
+		return *buffer
+	}
+
+	return make([]byte, 32*1024)
+}
+
+func (p *proxyBufferPool) Put(buffer []byte) {
+	p.pool.Put(&buffer)
+}
+
 func (s *Server) createReverseProxyWithHost(target *url.URL, proxyHost string) *httputil.ReverseProxy {
 	proxy := &httputil.ReverseProxy{
-		ErrorLog:  newFilteredLogger(s.config.verbose),
-		Transport: s.ensureUpstreamTransport(),
+		ErrorLog:   newFilteredLogger(s.config.verbose),
+		Transport:  s.ensureUpstreamTransport(),
+		BufferPool: reverseProxyBufferPool,
 		Rewrite: func(proxyRequest *httputil.ProxyRequest) {
 			out := proxyRequest.Out
 			out.URL.Host = maybeFormatV6Addr(proxyHost)
@@ -302,22 +345,8 @@ func (s *Server) createReverseProxyWithHost(target *url.URL, proxyHost string) *
 
 		// Remove duplicate headers with identical values
 		for key, values := range resp.Header {
-			if len(values) > 1 {
-				// Create a map to track unique values while preserving order
-				seen := make(map[string]bool)
-				var unique []string
-
-				for _, value := range values {
-					if !seen[value] {
-						seen[value] = true
-						unique = append(unique, value)
-					}
-				}
-
-				// Only update if we actually removed duplicates
-				if len(unique) < len(values) {
-					resp.Header[key] = unique
-				}
+			if len(values) > 1 && hasDuplicateHeaderValue(values) {
+				resp.Header[key] = uniqueHeaderValues(values)
 			}
 		}
 
@@ -493,11 +522,17 @@ func (s *Server) tlsConfigWithJA4(tlsConfig *tls.Config, transport string) *tls.
 	cfg := tlsConfig.Clone()
 	getConfigForClient := cfg.GetConfigForClient
 	cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-		s.recordJA4Fingerprint(hello, transport)
-		if getConfigForClient == nil {
-			return nil, nil
+		var config *tls.Config
+		if getConfigForClient != nil {
+			var err error
+			config, err = getConfigForClient(hello)
+			if err != nil {
+				// The handshake fails, so no request needs its fingerprint.
+				return nil, err
+			}
 		}
-		return getConfigForClient(hello)
+		s.recordJA4Fingerprint(hello, transport)
+		return config, nil
 	}
 
 	return cfg
@@ -556,15 +591,10 @@ func (s *Server) http3ConnContext(ctx context.Context, conn *quic.Conn) context.
 
 	localAddr := conn.LocalAddr().String()
 	remoteAddr := conn.RemoteAddr().String()
-	ja4 := s.fingerprints.Get(localAddr, remoteAddr)
+	ja4 := s.fingerprints.Take(localAddr, remoteAddr)
 	if ja4 == "" {
 		return ctx
 	}
-
-	go func() {
-		<-conn.Context().Done()
-		s.fingerprints.Delete(localAddr, remoteAddr)
-	}()
 
 	return middleware.ContextWithJA4Fingerprint(ctx, ja4)
 }

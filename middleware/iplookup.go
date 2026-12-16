@@ -8,10 +8,12 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.chief.tools/flowguard-proxy/config"
@@ -94,6 +96,8 @@ type IPLookupMiddleware struct {
 	configMgr *config.Manager
 	asnDB     *maxminddb.Reader
 	dbPath    string
+	dbFile    os.FileInfo // The file asnDB was opened from, to notice when it is replaced
+	asnCache  *asnRecordCache
 	mu        sync.RWMutex
 	stopChan  chan struct{}
 	stopped   bool
@@ -126,33 +130,53 @@ func (m *IPLookupMiddleware) loadASNDatabase() error {
 		return fmt.Errorf("failed to get database path: %w", err)
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	return m.openASNDatabase(dbPath)
+}
 
-	// Close existing database if open
-	if m.asnDB != nil {
-		// Check if path changed
-		if m.dbPath == dbPath {
-			// Same path, no need to reload
-			return nil
-		}
-		m.asnDB.Close()
+// openASNDatabase opens the database at dbPath unless it is the file already
+// open. A refreshed download replaces the file at the same path, so the path
+// alone cannot tell whether the database changed. The new database is opened
+// before taking the lock that lookups need.
+func (m *IPLookupMiddleware) openASNDatabase(dbPath string) error {
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		return fmt.Errorf("failed to open MMDB file: %w", err)
 	}
 
-	// Open the MMDB file
+	m.mu.RLock()
+	unchanged := m.asnDB != nil && m.dbPath == dbPath && sameDatabaseFile(m.dbFile, info)
+	m.mu.RUnlock()
+	if unchanged {
+		return nil
+	}
+
 	db, err := maxminddb.Open(dbPath)
 	if err != nil {
 		return fmt.Errorf("failed to open MMDB file: %w", err)
 	}
 
+	m.mu.Lock()
+	oldDB := m.asnDB
 	m.asnDB = db
+	m.asnCache = &asnRecordCache{}
 	m.dbPath = dbPath
-	if m.configMgr.IsVerbose() {
+	m.dbFile = info
+	m.mu.Unlock()
+	if oldDB != nil {
+		oldDB.Close()
+	}
+
+	if m.configMgr != nil && m.configMgr.IsVerbose() {
 		log.Printf("[middleware:iplookup] Loaded ASN database from %s", dbPath)
 	} else {
 		log.Printf("[middleware:iplookup] Loaded ASN database")
 	}
 	return nil
+}
+
+func sameDatabaseFile(previous, current os.FileInfo) bool {
+	return previous != nil && os.SameFile(previous, current) &&
+		previous.ModTime().Equal(current.ModTime()) && previous.Size() == current.Size()
 }
 
 // Handle enriches the request with IP and ASN information using HTTP middleware pattern
@@ -373,20 +397,59 @@ func (m *IPLookupMiddleware) lookupASN(ipStr string) *ASNInfo {
 		return nil
 	}
 
-	// Lookup ASN information
-	var asn ASNInfo
-	err := m.asnDB.Lookup(ip, &asn)
-	if err != nil {
+	// Find the record, then decode it unless it was decoded before. Many
+	// addresses share a record, so most lookups skip decoding.
+	offset, err := m.asnDB.LookupOffset(ip)
+	if err != nil || offset == maxminddb.NotFound {
 		// Silently ignore lookup errors (IP might not be in database)
+		return nil
+	}
+	if asn, ok := m.asnCache.get(offset); ok {
+		return asn
+	}
+
+	var record ASNInfo
+	if err := m.asnDB.Decode(offset, &record); err != nil {
 		return nil
 	}
 
 	// Return nil if no ASN found
-	if asn.ASN == "" {
-		return nil
+	var asn *ASNInfo
+	if record.ASN != "" {
+		asn = &record
 	}
+	m.asnCache.add(offset, asn)
+	return asn
+}
 
-	return &asn
+// asnRecordCacheSize caps how many decoded records are kept per database.
+const asnRecordCacheSize = 65_536
+
+// asnRecordCache keeps decoded database records by their offset. The records
+// are shared between requests, so they must not be modified.
+type asnRecordCache struct {
+	records sync.Map // offset -> *ASNInfo, nil for records without an ASN
+	size    atomic.Int64
+}
+
+func (c *asnRecordCache) get(offset uintptr) (*ASNInfo, bool) {
+	if c == nil {
+		return nil, false
+	}
+	asn, ok := c.records.Load(offset)
+	if !ok {
+		return nil, false
+	}
+	return asn.(*ASNInfo), true
+}
+
+func (c *asnRecordCache) add(offset uintptr, asn *ASNInfo) {
+	if c == nil || c.size.Load() >= asnRecordCacheSize {
+		return
+	}
+	if _, loaded := c.records.LoadOrStore(offset, asn); !loaded {
+		c.size.Add(1)
+	}
 }
 
 // ReloadDatabase reloads the ASN database (useful for periodic updates)

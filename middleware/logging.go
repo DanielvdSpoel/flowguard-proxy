@@ -24,17 +24,9 @@ import (
 )
 
 const (
-	ContextKeyRule              contextKey = "matched_rule"
-	ContextKeyAction            contextKey = "matched_action"
 	ContextKeyStreamID          contextKey = "stream_id"
 	ContextKeyStartTime         contextKey = "start_time"
-	ContextKeyRuleResult        contextKey = "rule_result"
-	ContextKeyChallengeInfo     contextKey = "challenge_info"
-	ContextKeyChallengeMatched  contextKey = "challenge_matched"
-	ContextKeyRateLimitApplied  contextKey = "rate_limit_applied"
 	ContextKeyMiddlewareEndTime contextKey = "middleware_end_time"
-	ContextKeyFail2BanInfo      contextKey = "fail2ban_info"
-	ContextKeySkipLog           contextKey = "skip_log"
 )
 
 type RequestLogEntryIPInfo struct {
@@ -150,6 +142,7 @@ type LoggingMiddleware struct {
 	hostInfo        *RequestLogEntryHostInfo
 	headerWhitelist []string
 	mu              sync.RWMutex
+	updateMu        sync.Mutex // Serializes updateLogOutput without blocking requests on mu
 }
 
 type recordedResponseStatus struct {
@@ -347,13 +340,18 @@ func (lm *LoggingMiddleware) onConfigChange(cfg *config.Config) {
 	}
 }
 
+// updateLogOutput applies the logging configuration. The sinks are updated
+// without holding mu, because closing a replaced sink can wait for it to
+// flush its remaining entries, and every request takes mu.
 func (lm *LoggingMiddleware) updateLogOutput(cfg *config.Config) error {
-	lm.mu.Lock()
-	defer lm.mu.Unlock()
+	lm.updateMu.Lock()
+	defer lm.updateMu.Unlock()
 
 	if cfg == nil || cfg.Logging == nil {
+		lm.mu.Lock()
 		lm.enabled = false
 		lm.hostInfo = nil
+		lm.mu.Unlock()
 		if err := lm.loggerManager.UpdateSinks(nil); err != nil {
 			log.Printf("[middleware:logging] Error closing sinks: %v", err)
 		}
@@ -366,34 +364,38 @@ func (lm *LoggingMiddleware) updateLogOutput(cfg *config.Config) error {
 
 	loggingCfg := cfg.Logging
 
-	// Update sinks in the logger manager
-	// The manager will intelligently detect which sinks have actually changed
-	if err := lm.loggerManager.UpdateSinks(loggingCfg.Sinks); err != nil {
-		return err
+	hostInfo := &RequestLogEntryHostInfo{
+		Version: lm.version,
 	}
-
-	// Update enabled status
-	lm.enabled = lm.loggerManager.HasSinks()
-
-	// Update host info
 	if cfg.Host != nil {
-		lm.hostInfo = &RequestLogEntryHostInfo{
+		hostInfo = &RequestLogEntryHostInfo{
 			ID:       cfg.Host.ID,
 			Name:     cfg.Host.Name,
 			Team:     cfg.Host.Team,
 			Instance: instance.ID(),
 			Version:  lm.version,
 		}
-	} else {
-		lm.hostInfo = &RequestLogEntryHostInfo{
-			Version: lm.version,
-		}
 	}
 
-	// Update header whitelist
+	// Apply what entries contain before installing new sinks, so a new sink
+	// never receives entries built with the previous header whitelist.
+	lm.mu.Lock()
+	lm.hostInfo = hostInfo
 	lm.headerWhitelist = loggingCfg.HeaderWhitelist
+	lm.mu.Unlock()
 
-	if lm.enabled {
+	// Update sinks in the logger manager
+	// The manager will intelligently detect which sinks have actually changed
+	if err := lm.loggerManager.UpdateSinks(loggingCfg.Sinks); err != nil {
+		return err
+	}
+	enabled := lm.loggerManager.HasSinks()
+
+	lm.mu.Lock()
+	lm.enabled = enabled
+	lm.mu.Unlock()
+
+	if enabled {
 		log.Printf("[middleware:logging] Logging enabled with %d sink(s)", lm.loggerManager.SinkCount())
 	} else {
 		log.Printf("[middleware:logging] Logging disabled (no sinks configured)")
@@ -431,19 +433,55 @@ func GetStartTime(r *http.Request) time.Time {
 	return time.Time{}
 }
 
+// requestLogState holds what the middleware decided about a request, for its
+// log entry. It is a single value in the request context that the setters
+// change, so recording a decision neither copies the request nor makes every
+// later context lookup walk past another layer. TimingMiddleware adds it, so
+// every copy of the request sees the same state.
+type requestLogState struct {
+	rule             *config.Rule
+	action           *config.RuleAction
+	ruleResult       string // Empty means proxied
+	skipLog          bool
+	fail2ban         *RequestLogEntryFail2BanInfo
+	challenge        *RequestLogEntryChallengeInfo
+	challengeMatched bool
+	rateLimitApplied bool
+}
+
+type requestLogStateContextKey struct{}
+
+func contextWithRequestLogState(ctx context.Context) context.Context {
+	return context.WithValue(ctx, requestLogStateContextKey{}, &requestLogState{})
+}
+
+func getRequestLogState(r *http.Request) *requestLogState {
+	state, _ := r.Context().Value(requestLogStateContextKey{}).(*requestLogState)
+	return state
+}
+
+// requestLogStateFor returns the state of r, adding it to r when the request
+// did not pass through TimingMiddleware.
+func requestLogStateFor(r *http.Request) *requestLogState {
+	if state := getRequestLogState(r); state != nil {
+		return state
+	}
+	state := &requestLogState{}
+	*r = *r.WithContext(context.WithValue(r.Context(), requestLogStateContextKey{}, state))
+	return state
+}
+
 func SetRuleMatch(r *http.Request, rule *config.Rule, action *config.RuleAction, result string) {
-	ctx := r.Context()
-	ctx = context.WithValue(ctx, ContextKeyRule, rule)
-	ctx = context.WithValue(ctx, ContextKeyAction, action)
-	ctx = context.WithValue(ctx, ContextKeyRuleResult, result)
-	*r = *r.WithContext(ctx)
+	state := requestLogStateFor(r)
+	state.rule = rule
+	state.action = action
+	state.ruleResult = result
 }
 
 // SetSkipLog marks a request whose log entry is skipped if it ends up proxied
 // with a successful response.
 func SetSkipLog(r *http.Request, rule *config.Rule) {
-	ctx := context.WithValue(r.Context(), ContextKeySkipLog, rule)
-	*r = *r.WithContext(ctx)
+	requestLogStateFor(r).skipLog = true
 }
 
 // shouldSkipLog reports whether a request marked by a skip_log rule can go
@@ -451,81 +489,78 @@ func SetSkipLog(r *http.Request, rule *config.Rule) {
 // limited, or that failed, is always logged, so skipping never hides
 // enforcement or errors.
 func shouldSkipLog(r *http.Request, status int) bool {
-	if _, ok := r.Context().Value(ContextKeySkipLog).(*config.Rule); !ok {
+	if state := getRequestLogState(r); state == nil || !state.skipLog {
 		return false
 	}
 	return GetRuleResult(r) == "proxy" && status < http.StatusBadRequest
 }
 
 func SetRuleResult(r *http.Request, result string) {
-	ctx := context.WithValue(r.Context(), ContextKeyRuleResult, result)
-	*r = *r.WithContext(ctx)
+	requestLogStateFor(r).ruleResult = result
 }
 
 func SetFail2BanInfo(r *http.Request, info RequestLogEntryFail2BanInfo) {
-	ctx := context.WithValue(r.Context(), ContextKeyFail2BanInfo, info)
-	*r = *r.WithContext(ctx)
+	requestLogStateFor(r).fail2ban = &info
 }
 
 func GetFail2BanInfo(r *http.Request) *RequestLogEntryFail2BanInfo {
-	if info, ok := r.Context().Value(ContextKeyFail2BanInfo).(RequestLogEntryFail2BanInfo); ok {
+	if state := getRequestLogState(r); state != nil && state.fail2ban != nil {
+		info := *state.fail2ban
 		return &info
 	}
 	return nil
 }
 
 func GetRuleResult(r *http.Request) string {
-	if actionTaken, ok := r.Context().Value(ContextKeyRuleResult).(string); ok {
-		return actionTaken
+	if state := getRequestLogState(r); state != nil && state.ruleResult != "" {
+		return state.ruleResult
 	}
 	return "proxy"
 }
 
 func GetRuleMatched(r *http.Request) *config.Rule {
-	if rule, ok := r.Context().Value(ContextKeyRule).(*config.Rule); ok {
-		return rule
+	if state := getRequestLogState(r); state != nil {
+		return state.rule
 	}
 	return nil
 }
 
 func GetActionMatched(r *http.Request) *config.RuleAction {
-	if action, ok := r.Context().Value(ContextKeyAction).(*config.RuleAction); ok {
-		return action
+	if state := getRequestLogState(r); state != nil {
+		return state.action
 	}
 	return nil
 }
 
 func SetChallengeInfo(r *http.Request, info RequestLogEntryChallengeInfo) {
 	info.Present = true
-	ctx := context.WithValue(r.Context(), ContextKeyChallengeInfo, info)
-	*r = *r.WithContext(ctx)
+	requestLogStateFor(r).challenge = &info
 }
 
 func GetChallengeInfo(r *http.Request) *RequestLogEntryChallengeInfo {
-	if info, ok := r.Context().Value(ContextKeyChallengeInfo).(RequestLogEntryChallengeInfo); ok {
+	if state := getRequestLogState(r); state != nil && state.challenge != nil {
+		info := *state.challenge
 		return &info
 	}
 	return nil
 }
 
 func SetChallengeMatched(r *http.Request) {
-	ctx := context.WithValue(r.Context(), ContextKeyChallengeMatched, true)
-	*r = *r.WithContext(ctx)
+	requestLogStateFor(r).challengeMatched = true
 }
 
 func GetChallengeMatched(r *http.Request) bool {
-	matched, _ := r.Context().Value(ContextKeyChallengeMatched).(bool)
-	return matched
+	state := getRequestLogState(r)
+	return state != nil && state.challengeMatched
 }
 
 func SetRateLimitApplied(r *http.Request) {
-	ctx := context.WithValue(r.Context(), ContextKeyRateLimitApplied, true)
-	*r = *r.WithContext(ctx)
+	requestLogStateFor(r).rateLimitApplied = true
 }
 
 func GetRateLimitApplied(r *http.Request) bool {
-	applied, _ := r.Context().Value(ContextKeyRateLimitApplied).(bool)
-	return applied
+	state := getRequestLogState(r)
+	return state != nil && state.rateLimitApplied
 }
 
 func generateStreamID() string {
@@ -577,7 +612,7 @@ func getRuleInfo(r *http.Request) RequestLogEntryRuleInfo {
 
 	// Calculate middleware latency (time from start to when proxy handler begins)
 	startTime := GetStartTime(r)
-	if middlewareEndTime, ok := r.Context().Value(ContextKeyMiddlewareEndTime).(time.Time); ok && !startTime.IsZero() {
+	if middlewareEndTime := GetMiddlewareEndTime(r); !middlewareEndTime.IsZero() && !startTime.IsZero() {
 		latency := middlewareEndTime.Sub(startTime)
 		if latency > 0 {
 			info.TookUS = new(latency.Microseconds())

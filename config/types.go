@@ -1,8 +1,11 @@
 package config
 
 import (
+	"net/netip"
 	"regexp"
+	"strings"
 
+	"go.chief.tools/flowguard-proxy/iplist"
 	"go.chief.tools/flowguard-proxy/pusher"
 )
 
@@ -62,12 +65,15 @@ type UpstreamHeadersConfig struct {
 }
 
 type TransparentUpstreamConfig struct {
-	FWMark          uint32        `json:"fwmark,omitempty"`
-	RouteTable      uint32        `json:"route_table,omitempty"`
-	RulePriority    uint32        `json:"rule_priority,omitempty"`
-	MaxClientPools  int           `json:"max_client_pools,omitempty"`
-	PoolIdleSeconds int           `json:"pool_idle_seconds,omitempty"`
-	AddressPairs    []AddressPair `json:"address_pairs,omitempty"`
+	FWMark          uint32 `json:"fwmark,omitempty"`
+	RouteTable      uint32 `json:"route_table,omitempty"`
+	RulePriority    uint32 `json:"rule_priority,omitempty"`
+	MaxClientPools  int    `json:"max_client_pools,omitempty"`
+	PoolIdleSeconds int    `json:"pool_idle_seconds,omitempty"`
+	// MaxIdleConnsPerClient is how many idle connections to each site a
+	// client's pool keeps open to the web server.
+	MaxIdleConnsPerClient int           `json:"max_idle_conns_per_client,omitempty"`
+	AddressPairs          []AddressPair `json:"address_pairs,omitempty"`
 }
 
 // AddressPair maps an IPv4 bind address to the IPv6 bind address that reaches
@@ -201,6 +207,8 @@ type MatchCondition struct {
 	Confidence      int      `json:"confidence,omitempty"` // Minimum confidence level (0-100) for IP list matches
 	RawMatch        bool     `json:"raw_match,omitempty"`  // Skip normalization for path matching
 	compiledRegex   *regexp.Regexp
+	ipTargets       *iplist.Set
+	valueSet        map[string]struct{}
 }
 
 type RuleActionChallengeConfig struct {
@@ -218,6 +226,51 @@ type RuleActionChallengeConfig struct {
 // GetCompiledRegex returns the compiled regex for a MatchCondition
 func (m *MatchCondition) GetCompiledRegex() *regexp.Regexp {
 	return m.compiledRegex
+}
+
+// IPTargets returns the IP addresses and CIDRs in Value and Values as a set.
+// Conditions loaded from the configuration file have it built once at load;
+// others build it on each call.
+func (m *MatchCondition) IPTargets() *iplist.Set {
+	if m.ipTargets != nil {
+		return m.ipTargets
+	}
+
+	return buildIPTargets(m)
+}
+
+func buildIPTargets(m *MatchCondition) *iplist.Set {
+	prefixes := make([]netip.Prefix, 0, len(m.Values)+1)
+	for _, target := range append([]string{m.Value}, m.Values...) {
+		if prefix, err := iplist.ParsePrefix(target); err == nil {
+			prefixes = append(prefixes, prefix)
+		}
+	}
+
+	return iplist.NewSet(prefixes)
+}
+
+// ValueSet returns Values as a set, lowercased for case-insensitive matches.
+// Conditions loaded from the configuration file have it built once at load;
+// others build it on each call.
+func (m *MatchCondition) ValueSet() map[string]struct{} {
+	if m.valueSet != nil {
+		return m.valueSet
+	}
+
+	return buildValueSet(m)
+}
+
+func buildValueSet(m *MatchCondition) map[string]struct{} {
+	set := make(map[string]struct{}, len(m.Values))
+	for _, value := range m.Values {
+		if m.CaseInsensitive {
+			value = strings.ToLower(value)
+		}
+		set[value] = struct{}{}
+	}
+
+	return set
 }
 
 // SetCompiledRegexInternal sets the compiled regex (for testing)

@@ -402,12 +402,13 @@ func tlsSecretFrom(item kubernetesSecret) (kubernetesTLSSecret, bool) {
 }
 
 // loadKubernetesSecret parses one TLS Secret. It returns nil when the Secret
-// cannot be parsed, is expired, or names no valid hostname.
-func (cm *Manager) loadKubernetesSecret(secret kubernetesTLSSecret, verbose bool) (*certificateWithMetadata, []string) {
+// cannot be parsed or names no valid hostname. An expired certificate is
+// returned too; the caller keeps it only as a fallback, like the other sources.
+func (cm *Manager) loadKubernetesSecret(parser *certificateParser, secret kubernetesTLSSecret, verbose bool) (*certificateWithMetadata, []string) {
 	source := "kubernetes:" + secret.id
 
 	combinedPEM := slices.Concat(secret.certificate, []byte("\n"), secret.key)
-	cert, err := cm.parseCombinedPEM(combinedPEM)
+	cert, err := parser.parse(combinedPEM)
 	if err != nil {
 		if verbose {
 			log.Printf("[cert_manager] Failed to parse certificate in Secret %s: %v", secret.id, err)
@@ -418,12 +419,7 @@ func (cm *Manager) loadKubernetesSecret(secret kubernetesTLSSecret, verbose bool
 		return nil, nil
 	}
 
-	if time.Now().After(cert.Leaf.NotAfter) {
-		if verbose {
-			log.Printf("[cert_manager] Skipping expired certificate in Secret %s (expired %s)", secret.id, cert.Leaf.NotAfter.Format("2006-01-02"))
-		}
-		return nil, nil
-	}
+	logExpiredCertificate(verbose, source, cert.Leaf)
 
 	hostnames := cm.getCertificateHostnames(cert.Leaf)
 	if len(hostnames) == 0 {

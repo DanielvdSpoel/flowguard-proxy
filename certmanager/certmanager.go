@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -51,11 +52,16 @@ type Manager struct {
 	cacheMutex        sync.RWMutex
 	watchedDirs       map[string]bool                       // Track which directories we're watching
 	hostnameCache     map[string][]*certificateWithMetadata // Maps hostname to array of certificates
+	expiredCache      map[string][]*certificateWithMetadata // Certificates already expired when loaded, by hostname
 	acmeCertificates  []*certificateWithMetadata            // Last successfully parsed Traefik ACME certificates
 	nginxCertFiles    []string                              // List of certificate files referenced in NGINX config
 	nginxConfigFiles  []string                              // List of NGINX config files to watch
 	nginxConfigLoaded bool                                  // True when the configured NGINX config was read successfully
 	kubernetes        *kubernetesSecrets                    // TLS Secrets of the cluster, when configured
+
+	// parsedCertificates holds the certificates parsed by the last load, by
+	// the SHA-256 of their PEM data, so a reload parses only changed files.
+	parsedCertificates map[[sha256.Size]byte]*tls.Certificate
 }
 
 // New creates a new certificate manager
@@ -70,6 +76,7 @@ func New(config Config) *Manager {
 	cm := &Manager{
 		config:           config,
 		hostnameCache:    make(map[string][]*certificateWithMetadata),
+		expiredCache:     make(map[string][]*certificateWithMetadata),
 		watcher:          watcher,
 		stopChan:         make(chan struct{}),
 		nginxConfigFiles: make([]string, 0),
@@ -135,7 +142,7 @@ func (cm *Manager) KubernetesSynced() bool {
 
 // GetTlsConfig returns the tls configuration for use in servers
 func (cm *Manager) GetTlsConfig() *tls.Config {
-	return &tls.Config{
+	config := &tls.Config{
 		GetCertificate: cm.getCertificate,
 		MinVersion:     tls.VersionTLS12,
 		// NCSC TLS Security Guidelines 2025-05 classify CBC as phase out and
@@ -150,6 +157,10 @@ func (cm *Manager) GetTlsConfig() *tls.Config {
 		},
 		NextProtos: cm.nextProtos(),
 	}
+	config.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		return cm.configForClient(config, hello)
+	}
+	return config
 }
 
 func (cm *Manager) nextProtos() []string {
@@ -160,49 +171,27 @@ func (cm *Manager) nextProtos() []string {
 	return []string{"h2", "http/1.1"}
 }
 
-// GetCertificateForHostname retrieves the best matching certificate for a given hostname
+// GetCertificateForHostname retrieves the best matching certificate for a
+// given hostname: a valid certificate that names it, else a valid default
+// certificate, else an expired certificate that names it, else an expired
+// default certificate.
+//
+// Expired certificates are a last resort so a TLS handshake still completes
+// when a certificate has lapsed, as it does on a web server serving the same
+// file. Without one, the handshake fails, and an ACME HTTP-01 challenge that
+// the web server redirects to HTTPS can never renew the certificate. Let's
+// Encrypt does not validate the certificate after such a redirect.
 func (cm *Manager) GetCertificateForHostname(hostname string) *tls.Certificate {
 	hostname = normalizeHostname(hostname)
 
 	cm.cacheMutex.RLock()
 	defer cm.cacheMutex.RUnlock()
 
-	// Gather all matching certificates from both exact and wildcard matches
-	var allCandidates []*certificateWithMetadata
-	seenPaths := make(map[string]bool)
-
-	// Check for exact hostname match
-	if candidates, exists := cm.hostnameCache[hostname]; exists {
-		for _, candidate := range candidates {
-			if !seenPaths[candidate.filePath] {
-				allCandidates = append(allCandidates, candidate)
-				seenPaths[candidate.filePath] = true
-			}
-		}
+	if cert := cm.matchingCertificateLocked(hostname); cert != nil {
+		return cert
 	}
 
-	// Check for wildcard matches by iterating through all wildcard patterns in cache
-	// For example, if hostname is "www.example.com", check if "*.example.com" matches
-	for cachedHostname, candidates := range cm.hostnameCache {
-		if strings.HasPrefix(cachedHostname, "*.") && cm.matchesWildcard(cachedHostname, hostname) {
-			for _, candidate := range candidates {
-				if !seenPaths[candidate.filePath] {
-					allCandidates = append(allCandidates, candidate)
-					seenPaths[candidate.filePath] = true
-				}
-			}
-		}
-	}
-
-	// If we have candidates, select the best valid one. If every matching
-	// certificate has expired, continue to the configured default certificate.
-	if len(allCandidates) > 0 {
-		if cert := selectBestCertificate(allCandidates); cert != nil {
-			return cert
-		}
-	}
-
-	// Finally, try to find any default certificate in cache if we were given a default hostname
+	// Next, try to find any default certificate in cache if we were given a default hostname
 	if cm.config.DefaultHostname != "" {
 		if candidates, exists := cm.hostnameCache[cm.config.DefaultHostname]; exists {
 			if cert := selectBestCertificate(candidates); cert != nil {
@@ -211,7 +200,65 @@ func (cm *Manager) GetCertificateForHostname(hostname string) *tls.Certificate {
 		}
 	}
 
+	// Finally, serve an expired certificate rather than fail the handshake
+	if cert := selectLatestExpiredCertificate(cm.matchingCandidatesLocked(hostname)); cert != nil {
+		return cert
+	}
+	if cm.config.DefaultHostname != "" {
+		candidates := append(slices.Clone(cm.hostnameCache[cm.config.DefaultHostname]), cm.expiredCache[cm.config.DefaultHostname]...)
+		if cert := selectLatestExpiredCertificate(candidates); cert != nil {
+			return cert
+		}
+	}
+
 	return nil
+}
+
+// hasCertificateForHostname reports whether a valid certificate names
+// hostname, exactly or by wildcard, not counting the default certificate.
+func (cm *Manager) hasCertificateForHostname(hostname string) bool {
+	hostname = normalizeHostname(hostname)
+
+	cm.cacheMutex.RLock()
+	defer cm.cacheMutex.RUnlock()
+	return cm.matchingCertificateLocked(hostname) != nil
+}
+
+// matchingCertificateLocked returns the best valid certificate that names
+// hostname exactly or by wildcard. The caller holds cacheMutex.
+func (cm *Manager) matchingCertificateLocked(hostname string) *tls.Certificate {
+	// Select the best valid candidate; nil when every one has expired
+	return selectBestCertificate(cm.matchingCandidatesLocked(hostname, cm.hostnameCache))
+}
+
+// matchingCandidatesLocked gathers the certificates in caches that name
+// hostname exactly or by wildcard, once each. Without caches it searches both
+// the valid and the expired certificates. The caller holds cacheMutex.
+func (cm *Manager) matchingCandidatesLocked(hostname string, caches ...map[string][]*certificateWithMetadata) []*certificateWithMetadata {
+	if len(caches) == 0 {
+		caches = []map[string][]*certificateWithMetadata{cm.hostnameCache, cm.expiredCache}
+	}
+
+	names := []string{hostname}
+	// A wildcard match, such as "*.example.com" for "www.example.com"
+	if pattern, ok := wildcardHostname(hostname); ok {
+		names = append(names, pattern)
+	}
+
+	var allCandidates []*certificateWithMetadata
+	seenPaths := make(map[string]bool)
+	for _, name := range names {
+		for _, cache := range caches {
+			for _, candidate := range cache[name] {
+				if !seenPaths[candidate.filePath] {
+					allCandidates = append(allCandidates, candidate)
+					seenPaths[candidate.filePath] = true
+				}
+			}
+		}
+	}
+
+	return allCandidates
 }
 
 // ShowCertificatesForHostname displays all certificates for a hostname and which will be served
@@ -230,26 +277,22 @@ func (cm *Manager) ShowCertificatesForHostname(hostname string) {
 	uniqueCandidates := make(map[string]*candidateWithMatch)
 
 	// Check for exact match
-	if candidates, exists := cm.hostnameCache[hostname]; exists {
-		for _, meta := range candidates {
-			if _, exists := uniqueCandidates[meta.filePath]; !exists {
-				uniqueCandidates[meta.filePath] = &candidateWithMatch{
-					meta:      meta,
-					matchType: "exact",
-				}
+	for _, meta := range append(slices.Clone(cm.hostnameCache[hostname]), cm.expiredCache[hostname]...) {
+		if _, exists := uniqueCandidates[meta.filePath]; !exists {
+			uniqueCandidates[meta.filePath] = &candidateWithMatch{
+				meta:      meta,
+				matchType: "exact",
 			}
 		}
 	}
 
-	// Check for wildcard matches - iterate through all cached hostnames
-	for cachedHostname, candidates := range cm.hostnameCache {
-		if strings.HasPrefix(cachedHostname, "*.") && cm.matchesWildcard(cachedHostname, hostname) {
-			for _, meta := range candidates {
-				if _, exists := uniqueCandidates[meta.filePath]; !exists {
-					uniqueCandidates[meta.filePath] = &candidateWithMatch{
-						meta:      meta,
-						matchType: "wildcard",
-					}
+	// Check for a wildcard match
+	if pattern, ok := wildcardHostname(hostname); ok {
+		for _, meta := range append(slices.Clone(cm.hostnameCache[pattern]), cm.expiredCache[pattern]...) {
+			if _, exists := uniqueCandidates[meta.filePath]; !exists {
+				uniqueCandidates[meta.filePath] = &candidateWithMatch{
+					meta:      meta,
+					matchType: "wildcard",
 				}
 			}
 		}
@@ -362,6 +405,7 @@ func (cm *Manager) ShowCertificatesForHostname(hostname string) {
 		fmt.Printf("  3. Wildcard over exact match\n")
 		fmt.Printf("  4. ECDSA over RSA\n")
 		fmt.Printf("  5. Longer validity period\n")
+		fmt.Printf("  Without a valid certificate or default certificate, the most recently expired one\n")
 		fmt.Println()
 	}
 }
@@ -741,8 +785,29 @@ func (cm *Manager) parseCombinedPEM(pemData []byte) (*tls.Certificate, error) {
 }
 
 func (cm *Manager) loadAllCertificates(verbose bool) {
-	// Load into temporary map
+	// Load into temporary maps. Certificates that have already expired go to
+	// their own map, so they are served only when no valid certificate matches.
 	tempHostnameCache := make(map[string][]*certificateWithMetadata)
+	tempExpiredCache := make(map[string][]*certificateWithMetadata)
+	now := time.Now()
+	expiredCount := 0
+	add := func(metadata *certificateWithMetadata, hostnames []string) bool {
+		cache := tempHostnameCache
+		valid := metadata.notAfter.After(now)
+		if !valid {
+			cache = tempExpiredCache
+			expiredCount++
+		}
+		for _, name := range hostnames {
+			cache[name] = append(cache[name], metadata)
+		}
+		return valid
+	}
+	parser := certificateParser{
+		manager:  cm,
+		previous: cm.parsedCertificates,
+		current:  make(map[[sha256.Size]byte]*tls.Certificate),
+	}
 
 	successCount := 0
 	fromDir := 0
@@ -757,24 +822,18 @@ func (cm *Manager) loadAllCertificates(verbose bool) {
 	// certificate directory if provided
 	if cm.config.CertPath != "" && IsDirectAdminRoot(cm.config.CertPath) {
 		for _, pair := range directAdminCertificates(cm.config.CertPath) {
-			metadata, hostnames := cm.loadCertificatePair(pair, verbose)
-			if metadata == nil {
+			metadata, hostnames := cm.loadCertificatePair(&parser, pair, verbose)
+			if metadata == nil || !add(metadata, hostnames) {
 				continue
-			}
-			for _, name := range hostnames {
-				tempHostnameCache[name] = append(tempHostnameCache[name], metadata)
 			}
 			successCount++
 			fromDirectAdmin++
 		}
 	} else if cm.config.CertPath != "" && IsCertbotRoot(cm.config.CertPath) {
 		for _, pair := range certbotCertificates(cm.config.CertPath) {
-			metadata, hostnames := cm.loadCertificatePair(pair, verbose)
-			if metadata == nil {
+			metadata, hostnames := cm.loadCertificatePair(&parser, pair, verbose)
+			if metadata == nil || !add(metadata, hostnames) {
 				continue
-			}
-			for _, name := range hostnames {
-				tempHostnameCache[name] = append(tempHostnameCache[name], metadata)
 			}
 			successCount++
 			fromCertbot++
@@ -798,7 +857,7 @@ func (cm *Manager) loadAllCertificates(verbose bool) {
 					continue
 				}
 
-				cert, err := cm.parseCombinedPEM(pemData)
+				cert, err := parser.parse(pemData)
 				if err != nil {
 					if verbose {
 						log.Printf("[cert_manager] Failed to parse certificate %s: %v", certFile, err)
@@ -806,23 +865,13 @@ func (cm *Manager) loadAllCertificates(verbose bool) {
 					continue
 				}
 
-				// Check if certificate is expired
-				if cert.Leaf != nil && time.Now().After(cert.Leaf.NotAfter) {
-					if verbose {
-						log.Printf("[cert_manager] Skipping expired certificate %s (expired %s)", certFile, cert.Leaf.NotAfter.Format("2006-01-02"))
-					}
-					continue
-				}
-
 				// Map the certificate to all its valid hostnames
 				if cert.Leaf != nil {
+					logExpiredCertificate(verbose, certFile, cert.Leaf)
 					hostnames := cm.getCertificateHostnames(cert.Leaf)
 					if len(hostnames) > 0 {
 						metadata := cm.extractCertificateMetadata(cert, certFile, hostnames)
-						if metadata != nil {
-							for _, name := range hostnames {
-								tempHostnameCache[name] = append(tempHostnameCache[name], metadata)
-							}
+						if metadata != nil && add(metadata, hostnames) {
 							successCount++
 							fromDir++
 						}
@@ -850,8 +899,8 @@ func (cm *Manager) loadAllCertificates(verbose bool) {
 			if metadata == nil || metadata.cert == nil || metadata.cert.Leaf == nil {
 				continue
 			}
-			for _, name := range cm.getCertificateHostnames(metadata.cert.Leaf) {
-				tempHostnameCache[name] = append(tempHostnameCache[name], metadata)
+			if !add(metadata, cm.getCertificateHostnames(metadata.cert.Leaf)) {
+				continue
 			}
 			successCount++
 			fromACME++
@@ -880,12 +929,9 @@ func (cm *Manager) loadAllCertificates(verbose bool) {
 			cm.nginxCertFiles = certFiles
 
 			for _, pair := range pairs {
-				metadata, hostnames := cm.loadCertificatePair(pair, verbose)
-				if metadata == nil {
+				metadata, hostnames := cm.loadCertificatePair(&parser, pair, verbose)
+				if metadata == nil || !add(metadata, hostnames) {
 					continue
-				}
-				for _, name := range hostnames {
-					tempHostnameCache[name] = append(tempHostnameCache[name], metadata)
 				}
 				successCount++
 				fromNginx++
@@ -897,12 +943,9 @@ func (cm *Manager) loadAllCertificates(verbose bool) {
 	// last known Secrets, so their certificates stay loaded.
 	if cm.kubernetes != nil {
 		for _, secret := range cm.kubernetes.snapshot() {
-			metadata, hostnames := cm.loadKubernetesSecret(secret, verbose)
-			if metadata == nil {
+			metadata, hostnames := cm.loadKubernetesSecret(&parser, secret, verbose)
+			if metadata == nil || !add(metadata, hostnames) {
 				continue
-			}
-			for _, name := range hostnames {
-				tempHostnameCache[name] = append(tempHostnameCache[name], metadata)
 			}
 			successCount++
 			fromKubernetes++
@@ -912,9 +955,11 @@ func (cm *Manager) loadAllCertificates(verbose bool) {
 	// Atomically swap the cache
 	cm.cacheMutex.Lock()
 	cm.hostnameCache = tempHostnameCache
+	cm.expiredCache = tempExpiredCache
 	cm.acmeCertificates = acmeCertificates
 	cm.nginxConfigLoaded = nginxConfigLoaded
 	cm.cacheMutex.Unlock()
+	cm.parsedCertificates = parser.current
 
 	// Build status message
 	var sources []string
@@ -942,11 +987,15 @@ func (cm *Manager) loadAllCertificates(verbose bool) {
 	}
 
 	log.Printf("[cert_manager] Loaded %d certificates (%s) covering %d hostnames", successCount, sourceMsg, len(tempHostnameCache))
+	if expiredCount > 0 {
+		log.Printf("[cert_manager] Loaded %d expired certificates covering %d hostnames, served only when no valid certificate matches", expiredCount, len(tempExpiredCache))
+	}
 }
 
 // loadCertificatePair reads and parses a certificate pair. It returns nil when
-// the pair cannot be read or parsed, is expired, or names no valid hostname.
-func (cm *Manager) loadCertificatePair(pair Certificate, verbose bool) (*certificateWithMetadata, []string) {
+// the pair cannot be read or parsed or names no valid hostname. An expired
+// certificate is returned too, to serve when no valid certificate matches.
+func (cm *Manager) loadCertificatePair(parser *certificateParser, pair Certificate, verbose bool) (*certificateWithMetadata, []string) {
 	combinedPEM, err := readCertificatePair(pair)
 	if err != nil {
 		if verbose {
@@ -955,7 +1004,7 @@ func (cm *Manager) loadCertificatePair(pair Certificate, verbose bool) (*certifi
 		return nil, nil
 	}
 
-	cert, err := cm.parseCombinedPEM(combinedPEM)
+	cert, err := parser.parse(combinedPEM)
 	if err != nil {
 		if verbose {
 			log.Printf("[cert_manager] Failed to parse certificate pair %s + %s: %v", pair.CertPath, pair.KeyPath, err)
@@ -966,12 +1015,7 @@ func (cm *Manager) loadCertificatePair(pair Certificate, verbose bool) (*certifi
 		return nil, nil
 	}
 
-	if time.Now().After(cert.Leaf.NotAfter) {
-		if verbose {
-			log.Printf("[cert_manager] Skipping expired certificate %s (expired %s)", pair.CertPath, cert.Leaf.NotAfter.Format("2006-01-02"))
-		}
-		return nil, nil
-	}
+	logExpiredCertificate(verbose, pair.CertPath, cert.Leaf)
 
 	hostnames := cm.getCertificateHostnames(cert.Leaf)
 	if len(hostnames) == 0 {
@@ -979,6 +1023,38 @@ func (cm *Manager) loadCertificatePair(pair Certificate, verbose bool) (*certifi
 	}
 
 	return cm.extractCertificateMetadata(cert, pair.CertPath, hostnames), hostnames
+}
+
+// logExpiredCertificate notes in verbose mode that an expired certificate is
+// kept only to serve when no valid certificate matches.
+func logExpiredCertificate(verbose bool, source string, leaf *x509.Certificate) {
+	if verbose && time.Now().After(leaf.NotAfter) {
+		log.Printf("[cert_manager] Certificate %s expired %s; serving it only when no valid certificate matches", source, leaf.NotAfter.Format("2006-01-02"))
+	}
+}
+
+// certificateParser parses certificates for one load, reusing the result of
+// the previous load for PEM data that did not change.
+type certificateParser struct {
+	manager  *Manager
+	previous map[[sha256.Size]byte]*tls.Certificate
+	current  map[[sha256.Size]byte]*tls.Certificate
+}
+
+func (p *certificateParser) parse(pemData []byte) (*tls.Certificate, error) {
+	key := sha256.Sum256(pemData)
+	if cert, ok := p.current[key]; ok {
+		return cert, nil
+	}
+	cert, ok := p.previous[key]
+	if !ok {
+		var err error
+		if cert, err = p.manager.parseCombinedPEM(pemData); err != nil {
+			return nil, err
+		}
+	}
+	p.current[key] = cert
+	return cert, nil
 }
 
 func (cm *Manager) getCertificateHostnames(cert *x509.Certificate) []string {
@@ -1065,20 +1141,16 @@ func normalizeHostname(hostname string) string {
 	return strings.ToLower(strings.TrimSuffix(hostname, "."))
 }
 
-func (cm *Manager) matchesWildcard(pattern, hostname string) bool {
-	if !strings.HasPrefix(pattern, "*.") {
-		return pattern == hostname
+// wildcardHostname returns the only wildcard name that can cover hostname,
+// such as "*.example.com" for "www.example.com". A wildcard covers exactly one
+// label, so hostnames without a dot have none.
+func wildcardHostname(hostname string) (string, bool) {
+	_, parent, found := strings.Cut(hostname, ".")
+	if !found {
+		return "", false
 	}
 
-	// For wildcard certificates like *.example.com
-	suffix := pattern[1:] // .example.com
-	if !strings.HasSuffix(hostname, suffix) {
-		return false
-	}
-
-	// Check that there's exactly one more domain component
-	prefix := strings.TrimSuffix(hostname, suffix)
-	return !strings.Contains(prefix, ".")
+	return "*." + parent, true
 }
 
 func (cm *Manager) getCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -1088,6 +1160,28 @@ func (cm *Manager) getCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate,
 	}
 
 	return nil, fmt.Errorf("no certificate found for %s", hello.ServerName)
+}
+
+// configForClient runs before session resumption, which skips
+// GetCertificate, so a client cannot resume a session for a hostname whose
+// certificate has since been removed. Without any certificate to serve, the
+// handshake fails. A hostname served the default certificate gets a full
+// handshake with it instead of resuming a session made with its own.
+func (cm *Manager) configForClient(config *tls.Config, hello *tls.ClientHelloInfo) (*tls.Config, error) {
+	if hello.ServerName != "" && cm.hasCertificateForHostname(hello.ServerName) {
+		return nil, nil
+	}
+	if cm.GetCertificateForHostname(hello.ServerName) == nil {
+		return nil, fmt.Errorf("no certificate found for %s", hello.ServerName)
+	}
+	if hello.ServerName == "" {
+		return nil, nil
+	}
+
+	withoutResumption := config.Clone()
+	withoutResumption.GetConfigForClient = nil
+	withoutResumption.SessionTicketsDisabled = true
+	return withoutResumption, nil
 }
 
 func (cm *Manager) watchCertificates() {
@@ -1256,4 +1350,26 @@ func selectBestCertificate(candidates []*certificateWithMetadata) *tls.Certifica
 	})
 
 	return valid[0].cert
+}
+
+// selectLatestExpiredCertificate selects the expired candidate that expired
+// last, preferring a trusted one when two expired at the same time. It
+// returns nil when no candidate has expired.
+func selectLatestExpiredCertificate(candidates []*certificateWithMetadata) *tls.Certificate {
+	now := time.Now()
+	var latest *certificateWithMetadata
+	for _, candidate := range candidates {
+		if candidate.notAfter.After(now) {
+			continue
+		}
+		if latest == nil || candidate.notAfter.After(latest.notAfter) ||
+			(candidate.notAfter.Equal(latest.notAfter) && candidate.isTrusted && !latest.isTrusted) {
+			latest = candidate
+		}
+	}
+	if latest == nil {
+		return nil
+	}
+
+	return latest.cert
 }
