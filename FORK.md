@@ -56,10 +56,17 @@ it, from 1. After syncing upstream 0.35.0, the next fork release is `0.35.0.1`. 
 number makes every fork release newer than the upstream release it builds on, never equal
 to another upstream version, and Renovate still compares it as a plain version.
 
+The program inside reports only `A.B.C` (`flowguard version`, the control panel): with
+`0.34.0.1` FlowGuard's control panel sent a config without the request-log sink seconds
+after the proxy registered, so no request logs arrived (2026-12-16). The image tag and its
+`org.opencontainers.image.version` label keep the fourth number; `image.yml` strips it
+only from the `VERSION` build argument.
+
 | Image | Upstream included | Fork changes |
 |---|---|---|
 | 0.34.0 | main of 2026-11-18 (0.33.4, never released); before this scheme | Kubernetes sidecar, image |
 | 0.34.0.1 | 0.34.0 | Kubernetes sidecar, image, `--kubernetes-namespaces` |
+| 0.34.0.2 | 0.34.0 | as 0.34.0.1; reports version 0.34.0, so request logs upload again |
 
 To release: sync first, add a row here, then tag the commit on main:
 
