@@ -50,17 +50,23 @@ brings new ones. A squashed sync conflicts again on everything it contained.
 
 ## Releases
 
-The fork publishes its image from `image-vX.Y.Z` tags (README, "Image"). Its version
-numbers are the fork's own and can repeat an upstream version with different contents,
-so each fork release says below which upstream it contains.
+The fork publishes its image from `image-vA.B.C.N` tags (README, "Image"): `A.B.C` is
+the upstream release the fork's main contains, `N` counts the fork's releases on top of
+it, from 1. After syncing upstream 0.35.0, the next fork release is `0.35.0.1`. The fourth
+number makes every fork release newer than the upstream release it builds on, never equal
+to another upstream version, and Renovate still compares it as a plain version.
 
 | Image | Upstream included | Fork changes |
 |---|---|---|
-| 0.34.0 | main of 2026-11-18 (0.33.4, never released) | Kubernetes sidecar, image |
+| 0.34.0 | main of 2026-11-18 (0.33.4, never released); before this scheme | Kubernetes sidecar, image |
+| 0.34.0.1 | 0.34.0 | Kubernetes sidecar, image, `--kubernetes-namespaces` |
 
-To release: sync first, add a row here, move the fork's Unreleased entries in
-CHANGELOG.md under the new version, then tag:
+To release: sync first, add a row here, then tag the commit on main:
 
 ```bash
-git tag image-vX.Y.Z origin/main && git push origin image-vX.Y.Z
+git tag image-vA.B.C.N origin/main && git push origin image-vA.B.C.N
 ```
+
+The fork's own CHANGELOG.md entries stay under Unreleased; moving them under a version
+of the fork's would conflict with upstream's next release section. This table is the
+record of what each fork image contains.
