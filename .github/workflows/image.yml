@@ -5,6 +5,7 @@ name: Build and Publish Image
 #
 #   v1.2.3 tag        ->  :1.2.3 and :latest
 #   image-v1.2.3 tag  ->  :1.2.3 and :latest
+#   image-v1.2.3.4    ->  :1.2.3.4 and :latest (the fork's scheme, FORK.md)
 #   main              ->  :main and :sha-<commit>
 #   manually          ->  the tag you enter, built from the branch you pick
 #
@@ -61,8 +62,8 @@ jobs:
           elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             VERSION="${GITHUB_REF_NAME#image-}"
             VERSION="${VERSION#v}"
-            if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::Version tags must be vX.Y.Z or image-vX.Y.Z."
+            if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+              echo "::error::Version tags must be vX.Y.Z, image-vX.Y.Z or image-vX.Y.Z.N."
               exit 1
             fi
             TAGS="${VERSION} latest"
