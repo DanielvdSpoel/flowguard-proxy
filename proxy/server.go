@@ -444,6 +444,13 @@ func (c *ServerConfig) publicHTTPSPort() string {
 	return c.bindPort
 }
 
+// tcpIdleTimeout closes HTTP/1.1 and HTTP/2 connections without a request in
+// progress. The fork uses 90 seconds, upstream 900: behind a load balancer with a
+// connection limit, idle connections use up that limit. One scan through a CDN can
+// open hundreds of connections, and at 900 seconds they kept new visitors out for
+// 12 minutes. HTTP/2 clients get a GOAWAY before the connection closes.
+const tcpIdleTimeout = 90 * time.Second
+
 func (s *Server) Start(tlsConfig *tls.Config, errChan chan<- error) error {
 	addr := fmt.Sprintf("%s:%s", maybeFormatV6Addr(s.config.bindAddr), s.config.bindPort)
 	protocols := s.config.resolvedProtocols()
@@ -467,7 +474,7 @@ func (s *Server) Start(tlsConfig *tls.Config, errChan chan<- error) error {
 		Protocols:    httpServerProtocols(protocols, tcpTLSConfig != nil),
 		ConnContext:  s.tcpConnContext,
 		ReadTimeout:  300 * time.Second,
-		IdleTimeout:  900 * time.Second,
+		IdleTimeout:  tcpIdleTimeout,
 		WriteTimeout: 300 * time.Second,
 	}
 
