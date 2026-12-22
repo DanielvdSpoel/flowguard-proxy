@@ -18,6 +18,10 @@ release.
 - `flowguard run` now downloads the configuration with the host key in `FLOWGUARD_KEY` when the configuration file does not exist yet or belongs to another key, so containers need no `flowguard setup`.
 - Added `--upstream-address`, `--upstream-http-port` and `--upstream-https-port` to `flowguard run`, for a backend that shares FlowGuard's network namespace but not ports 80 and 443.
 
+### Changed
+
+- FlowGuard now closes HTTP/1.1 and HTTP/2 connections after 90 seconds without a request, instead of 15 minutes. Behind a load balancer with a connection limit, idle connections no longer keep new visitors out.
+
 ## [0.34.0]
 
 ### Performance

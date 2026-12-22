@@ -12,7 +12,7 @@ This file is the fork's own; upstream has no FORK.md, so it never conflicts.
 ## What the fork changes
 
 New files, which never conflict: `certmanager/kubernetes.go` and its test,
-`proxy/upstream_override_test.go`, `cmd/run_test.go`, `Dockerfile`,
+`proxy/upstream_override_test.go`, `proxy/idle_timeout_test.go`, `cmd/run_test.go`, `Dockerfile`,
 `.dockerignore`, `.github/workflows/image.yml`, `.github/workflows/sync-upstream.yml`,
 `bin/sync-upstream.sh`, `deploy/kubernetes/`, this file.
 
@@ -23,6 +23,7 @@ Changes to upstream files, where a sync can conflict:
 | `certmanager/certmanager.go` | the `kubernetes` field, `KubernetesSynced`, loading the Secrets in `loadAllCertificates` | keep upstream's version and add the fork's lines back; Secrets load like the other sources (same parser, same `add`) |
 | `cmd/run.go` | `--kubernetes-certificates` and `--upstream-*` flags, key from `FLOWGUARD_KEY` | keep both sets of flags |
 | `proxy/manager.go`, `proxy/server.go`, `proxy/upstream.go` | the upstream address override | keep both |
+| `proxy/server.go` | `tcpIdleTimeout`: idle TCP connections close after 90 seconds (upstream: 900) | keep the fork's value |
 | `.github/workflows/ci.yml` | the container image job | keep both jobs |
 | `README.md` | "Run on Kubernetes" and the image section | keep both |
 | `CHANGELOG.md` | the fork's entries under Unreleased | the fork's Unreleased section on top, then upstream's releases unchanged |
@@ -67,6 +68,7 @@ only from the `VERSION` build argument.
 | 0.34.0 | main of 2026-11-18 (0.33.4, never released); before this scheme | Kubernetes sidecar, image |
 | 0.34.0.1 | 0.34.0 | Kubernetes sidecar, image, `--kubernetes-namespaces` |
 | 0.34.0.2 | 0.34.0 | as 0.34.0.1; reports version 0.34.0, so request logs upload again |
+| 0.34.0.3 | 0.34.0 | as 0.34.0.2; idle TCP connections close after 90 seconds instead of 900 |
 
 To release: sync first, add a row here, then tag the commit on main:
 
